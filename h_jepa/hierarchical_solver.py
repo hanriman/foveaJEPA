@@ -1,5 +1,14 @@
 
-"""Hierarchical planner: one gradient solver per level of a hierarchical world model, planned top-down."""
+"""Hierarchical planner: one gradient solver per level of a hierarchical world model, planned top-down.
+
+References:
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 3.3 (top-down subgoal
+      planning, cross-level state/action cost projection, goal anchoring, and
+      horizon-1 upper skip).
+    - Mayne et al. (2000), "Constrained Model Predictive Control: Stability and
+      Optimality", Automatica 36(6), 789–814 (receding-/shrinking-horizon MPC).
+"""
 
 from collections.abc import Mapping
 from typing import Any

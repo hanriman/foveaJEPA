@@ -45,7 +45,7 @@ eval:
   goal_offset_steps: 75
   eval_budget: 90
   img_size: 224
-  dataset_name: pusht_expert_train
+  dataset_name: pusht_expert_val
   callables:
   - method: _set_state
     args:

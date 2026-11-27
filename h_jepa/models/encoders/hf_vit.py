@@ -1,3 +1,15 @@
+"""HuggingFace Vision Transformer (ViT) factory with optional DePatch stem.
+
+References:
+    - Dosovitskiy et al. (2021), "An Image is Worth 16x16 Words: Transformers
+      for Image Recognition at Scale", ICLR 2021 (arXiv:2010.11929).
+    - Touvron et al. (2021), "Training data-efficient image transformers &
+      distillation through attention" (DeiT-Ti/S/B configs), ICML 2021
+      (arXiv:2012.12877).
+    - Chen et al. (2021), "DPT: Deformable Patch-based Transformer for Visual
+      Recognition", ACM MM 2021 (arXiv:2107.14467).
+"""
+
 from torch import nn
 from transformers import ViTConfig, ViTModel
 
@@ -24,8 +36,15 @@ def create_hf_vit(
     depatch_use_norm: bool = False,
     depatch_reg_weight: float = 0.0,
     depatch_offset_lr_mult: float = 0.25,
+    depatch_anti_alias: bool = True,
     **kwargs,
 ) -> nn.Module:
+    """Build a HuggingFace ViT backbone with rigid Conv2d or DePatch patch stem.
+
+    References:
+        - Dosovitskiy et al. (2021), ViT (arXiv:2010.11929).
+        - Chen et al. (2021), DPT (arXiv:2107.14467) when ``patch_type='depatch'``.
+    """
     del depatch_offset_lr_mult  # Consumed by optimizer factory in main_hjepa.py
     if size not in VIT_SIZE_CONFIGS:
         raise ValueError(
@@ -65,6 +84,8 @@ def create_hf_vit(
             offset_hidden_dim=depatch_offset_hidden_dim,
             use_norm=depatch_use_norm,
             reg_weight=depatch_reg_weight,
+            initializer_range=config.initializer_range,
+            anti_alias=depatch_anti_alias,
         )
 
     model.config.interpolate_pos_encoding = True

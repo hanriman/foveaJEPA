@@ -115,6 +115,7 @@ level1:
     depatch_max_scale: 2.0
     depatch_offset_lr_mult: 0.25
     depatch_reg_weight: 0.0
+    depatch_anti_alias: true
     projector:
       type: mlp
   predictor:

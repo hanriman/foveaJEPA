@@ -1,4 +1,21 @@
-"""Deformable Patch Embedding (DePatch) for Level-1 ViT encoders."""
+"""Deformable Patch Embedding (DePatch) for Level-1 ViT encoders.
+
+References:
+    - Chen et al. (2021), "DPT: Deformable Patch-based Transformer for Visual
+      Recognition", ACM MM 2021 (arXiv:2107.14467), Sec. 3.2–3.3.
+    - Jaderberg et al. (2015), "Spatial Transformer Networks", NeurIPS 2015
+      (arXiv:1506.02025), Sec. 3.3 (differentiable bilinear grid sampling).
+    - Dai et al. (2017), "Deformable Convolutional Networks", ICCV 2017
+      (arXiv:1703.06211), Sec. 2.1 (zero-initialized offset prediction).
+    - Williams (1983), "Pyramidal Parametrics", SIGGRAPH 1983 (trilinear
+      mipmap anti-aliasing under downsampling / zoom-out).
+    - Peebles & Xie (2023), "Scalable Diffusion Models with Transformers",
+      ICCV 2023 (arXiv:2212.09748); Zhang et al. (2023), "ControlNet",
+      ICCV 2023 (arXiv:2302.05543) (zero-initialized residual conditioning).
+    - Wu & He (2018), "Group Normalization", ECCV 2018 (arXiv:1803.08494);
+      Hendrycks & Gimpel (2016), "Gaussian Error Linear Units (GELUs)",
+      arXiv:1606.08415.
+"""
 
 from __future__ import annotations
 
@@ -36,8 +53,15 @@ class _OffsetNet(nn.Module):
     """Lightweight CNN predicting per-patch raw (dx, dy, ds_x, ds_y) on the GxG grid.
 
     Uses a stride-P stem followed by two 3x3 spatial context convs (5x5 patch receptive
-    field >= max_shift=1.5 patches) and an exact zero-initialized 1x1 output head so
-    Step 0 is an exact identity rigid grid.
+    field >= 2 * max_shift = 3.0 patches) with GroupNorm + GELU and an exact
+    zero-initialized 1x1 output head so Step 0 is an exact identity rigid grid.
+
+    References:
+        - Chen et al. (2021), DPT (arXiv:2107.14467), Sec. 3.2: adapted from DPT's
+          feature-map offset predictor (Stages 2–4) to raw RGB inputs at Stage 1 by
+          using a 3-layer convolutional context stem.
+        - Dai et al. (2017), DCN (arXiv:1703.06211): zero-initialized offset head.
+        - Wu & He (2018), GroupNorm (arXiv:1803.08494): batch-size-invariant norm.
     """
 
     def __init__(
@@ -81,6 +105,25 @@ class DeformablePatchEmbed(nn.Module):
     Drop-in replacement for HuggingFace ``ViTPatchEmbeddings``:
     accepts ``pixel_values`` of shape ``[B, C, H, W]`` and returns
     patch tokens of shape ``[B, Gh * Gw, embed_dim]``.
+
+    Key theoretical adaptations vs. DPT (Chen et al., 2021):
+        1. Applied at Stage 1 on raw RGB images (DPT uses rigid Conv2d at Stage 1
+           and DePatch at Stages 2–4 on feature maps).
+        2. Uses symmetric log-scale parameterization ``exp(ln(s_max) * tanh(.))``
+           instead of DPT's ``relu(tanh(.))`` ``pointwhCoder`` to support both
+           foveal zoom-in (``s < 1``) and peripheral zoom-out (``s > 1``).
+        3. Uses portable ``float32`` ``F.grid_sample`` with differentiable trilinear
+           mipmap anti-aliasing (Williams, 1983) when zoom-out stride exceeds 2 px,
+           replacing DPT's custom ``MSDeformAttn`` CUDA op.
+        4. Adds zero-initialized residual geometry conditioning ``geom_pos_mlp``
+           so tokens retain explicit awareness of their shifted/scaled patch boxes.
+
+    References:
+        - Chen et al. (2021), DPT, ACM MM 2021 (arXiv:2107.14467), Sec. 3.2–3.3.
+        - Jaderberg et al. (2015), STN, NeurIPS 2015 (arXiv:1506.02025), Sec. 3.3.
+        - Williams (1983), Pyramidal Parametrics, SIGGRAPH 1983 (mipmap blending).
+        - Dosovitskiy et al. (2021), ViT, ICLR 2021 (arXiv:2010.11929) (init parity).
+        - Peebles & Xie (2023), DiT (arXiv:2212.09748) (zero-init residual MLP).
     """
 
     def __init__(
@@ -95,6 +138,8 @@ class DeformablePatchEmbed(nn.Module):
         offset_hidden_dim: int = 64,
         use_norm: bool = False,
         reg_weight: float = 0.0,
+        initializer_range: float = 0.02,
+        anti_alias: bool = True,
     ) -> None:
         super().__init__()
         img_h, img_w = _to_2tuple(image_size)
@@ -125,6 +170,8 @@ class DeformablePatchEmbed(nn.Module):
         self.max_shift_patches = float(max_shift_patches)
         self.max_scale = float(max_scale)
         self.reg_weight = float(reg_weight)
+        self.initializer_range = float(initializer_range)
+        self.anti_alias = bool(anti_alias)
 
         # Canonical grid centers and half-widths in [-1, 1] (align_corners=False)
         cy_1d = torch.linspace(-1.0 + 1.0 / gh, 1.0 - 1.0 / gh, gh, dtype=torch.float32)
@@ -151,7 +198,16 @@ class DeformablePatchEmbed(nn.Module):
 
         # Named `projection` to match HuggingFace ViTPatchEmbeddings.projection
         # (ViTModel.forward checks embeddings.patch_embeddings.projection.weight.dtype).
+        # Variance-matched to HF ViT Conv2d(patch_h, patch_w) initialized with
+        # normal_(std=initializer_range) and zero bias: scaling std by sqrt(P_h*P_w)/K
+        # preserves Step-0 token output variance on smooth images when K < P.
         self.projection = nn.Linear(self.num_channels * sample_k * sample_k, self.embed_dim)
+        proj_std = self.initializer_range * math.sqrt(
+            (patch_h * patch_w) / float(sample_k * sample_k)
+        )
+        nn.init.normal_(self.projection.weight, mean=0.0, std=proj_std)
+        nn.init.zeros_(self.projection.bias)
+
         self.norm = nn.LayerNorm(self.embed_dim) if use_norm else nn.Identity()
 
         # Dynamic geometry conditioning with zero-initialized output layer
@@ -160,6 +216,8 @@ class DeformablePatchEmbed(nn.Module):
             nn.GELU(),
             nn.Linear(self.embed_dim, self.embed_dim),
         )
+        nn.init.normal_(self.geom_pos_mlp[0].weight, mean=0.0, std=self.initializer_range)
+        nn.init.zeros_(self.geom_pos_mlp[0].bias)
         nn.init.zeros_(self.geom_pos_mlp[-1].weight)
         nn.init.zeros_(self.geom_pos_mlp[-1].bias)
 
@@ -209,11 +267,12 @@ class DeformablePatchEmbed(nn.Module):
         raw_offsets = self.offset_net(x_off)
 
         gh, gw = self.grid_size
+        patch_h, patch_w = self.patch_size
         max_shift_x = self.max_shift_patches * (2.0 / gw)
         max_shift_y = self.max_shift_patches * (2.0 / gh)
         log_max_scale = math.log(self.max_scale)
 
-        # CRITICAL (bf16 safety): build sampling coordinates and run grid_sample in float32.
+        # CRITICAL (bf16/fp16 safety): build sampling coordinates and run grid_sample in float32.
         with _disable_autocast(device):
             raw = raw_offsets.float().flatten(2)  # [B, 4, N]
             dx = max_shift_x * torch.tanh(raw[:, 0, :])
@@ -238,13 +297,36 @@ class DeformablePatchEmbed(nn.Module):
             grid_y = cy.unsqueeze(-1) + hh.unsqueeze(-1) * sub_v  # [B, N, K*K]
             grid = torch.stack([grid_x, grid_y], dim=-1)  # [B, N, K*K, 2]
 
+            x_fp32 = pixel_values.float()
             sampled = F.grid_sample(
-                pixel_values.float(),
+                x_fp32,
                 grid,
                 mode="bilinear",
                 padding_mode="border",
                 align_corners=False,
             )  # [B, C, N, K*K]
+
+            # Differentiable trilinear mipmap anti-aliasing (Williams, SIGGRAPH 1983):
+            # A 2x2 bilinear kernel aliases whenever sampling stride exceeds 2 pixels
+            # (e.g., zoom-out s > 1 on P=14, K=7 gives up to 4 px stride). Under
+            # align_corners=False, [-1, 1] maps identically across 2x avg-pooled mipmaps.
+            if self.anti_alias and h >= 2 and w >= 2 and h % 2 == 0 and w % 2 == 0:
+                stride_x = (patch_w / float(self.sample_k)) * sx
+                stride_y = (patch_h / float(self.sample_k)) * sy
+                eff_stride = torch.maximum(stride_x, stride_y)  # [B, N]
+                if bool((eff_stride > 2.0).any()):
+                    x_mip1 = F.avg_pool2d(x_fp32, kernel_size=2, stride=2)
+                    sampled_mip1 = F.grid_sample(
+                        x_mip1,
+                        grid,
+                        mode="bilinear",
+                        padding_mode="border",
+                        align_corners=False,
+                    )
+                    alpha = torch.log2(eff_stride.clamp_min(2.0) * 0.5).clamp(0.0, 1.0)
+                    alpha = alpha.unsqueeze(1).unsqueeze(-1)  # [B, 1, N, 1]
+                    sampled = (1.0 - alpha) * sampled + alpha * sampled_mip1
+
             sampled = sampled.permute(0, 2, 1, 3).reshape(
                 b, self.num_patches, c * self.sample_k * self.sample_k
             )
@@ -262,8 +344,17 @@ class DeformablePatchEmbed(nn.Module):
                 }
 
             if self.reg_weight > 0.0:
+                # Dimensionless bound-normalized penalty in [0, 1] per axis:
+                # grid-size invariant and balanced between shifts and log-scales.
+                norm_dx = dx / max(max_shift_x, 1e-6)
+                norm_dy = dy / max(max_shift_y, 1e-6)
+                norm_lsx = log_sx / max(log_max_scale, 1e-6)
+                norm_lsy = log_sy / max(log_max_scale, 1e-6)
                 self._last_reg_loss = (
-                    dx.square() + dy.square() + log_sx.square() + log_sy.square()
+                    norm_dx.square()
+                    + norm_dy.square()
+                    + norm_lsx.square()
+                    + norm_lsy.square()
                 ).mean()
             else:
                 self._last_reg_loss = None

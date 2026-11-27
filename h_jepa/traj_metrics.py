@@ -1,6 +1,17 @@
-# Planned-vs-GT DROID end-effector path metrics, copied verbatim from the original planning code
-# (the published DROID numbers): do not change the numerics.
-# Actions are [T, A] raw delta-poses: 0:3 xyz, 3:6 orientation, 6 gripper.
+"""Planned-vs-GT DROID end-effector path metrics (discrete Fréchet & cumulative delta).
+
+Copied verbatim from the original H-JEPA planning code (published DROID numbers):
+do not change the numerics. Actions are [T, A] raw delta-poses: 0:3 xyz,
+3:6 orientation, 6 gripper.
+
+References:
+    - Eiter & Mannila (1994), "Computing Discrete Fréchet Distance", TU Wien
+      Technical Report CD-TR 94/64, Algorithm 1 (dynamic-programming discrete
+      Fréchet distance).
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 5 / Fig. 9b (Fréchet
+      skill over zero-motion floor and cumulative ATE).
+"""
 import numpy as np
 import torch
 

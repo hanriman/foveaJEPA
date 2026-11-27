@@ -1,3 +1,14 @@
+"""Autoregressive and causal action-conditioned latent predictors.
+
+References:
+    - Peebles & Xie (2023), "Scalable Diffusion Models with Transformers" (DiT),
+      ICCV 2023 (arXiv:2212.09748), Sec. 3 (AdaLN-Zero conditioning).
+    - Zhou et al. (2024), "DINO-WM", arXiv:2411.04983 (causal action-conditioned
+      latent dynamics predictor).
+    - Maes et al. (2026), LeWorldModel (arXiv:2603.19312); Zhang et al. (2026),
+      H-JEPA (arXiv:2610.06805), Sec. 3.
+"""
+
 import torch
 import torch.nn.functional as F
 from torch import nn

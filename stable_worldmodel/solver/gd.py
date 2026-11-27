@@ -1,4 +1,14 @@
-"""Gradient-based solver for model-based planning."""
+"""Gradient-based solver for model-based latent planning.
+
+References:
+    - Mayne et al. (2000), "Constrained Model Predictive Control: Stability and
+      Optimality", Automatica 36(6), 789–814 (receding-horizon MPC).
+    - Bharadhwaj et al. (2020), "Model-Predictive Control via Cross-Entropy and
+      Gradient-Based Optimization", L4DC 2020 (arXiv:2005.05270).
+    - Zhou et al. (2024), "DINO-WM", arXiv:2411.04983 (latent GD planning).
+    - Maes et al. (2026), LeWorldModel (arXiv:2603.19312); Zhang et al. (2026),
+      H-JEPA (arXiv:2610.06805), Sec. 3.3 (FIFO latent-action prior & clipping).
+"""
 
 import time
 from typing import Any

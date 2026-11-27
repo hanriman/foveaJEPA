@@ -1,3 +1,12 @@
+"""Frozen-backbone state probing (macro-NMSE) and pixel decoding evaluation.
+
+References:
+    - Alain & Bengio (2017), "Understanding Intermediate Layers Using Linear
+      Classifier Probes", ICLR 2017 Workshop (arXiv:1610.01644).
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 4.
+"""
+
 from __future__ import annotations
 
 import math

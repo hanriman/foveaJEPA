@@ -1,3 +1,11 @@
+"""Encoder factory registry for Level-1 visual and Level-2+ latent encoders.
+
+References:
+    - Dosovitskiy et al. (2021), ViT, ICLR 2021 (arXiv:2010.11929).
+    - Chen et al. (2021), DPT, ACM MM 2021 (arXiv:2107.14467).
+    - Zhang et al. (2026), H-JEPA, arXiv:2610.06805, Sec. 3.
+"""
+
 from __future__ import annotations
 
 from .encoders import (

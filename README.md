@@ -10,7 +10,7 @@ The dynamics predictor, SIGReg, upper-level encoders (`l >= 2`), and test-time p
 | **2. Pure DePatch** | `depatch`, `lambda_idm_l1=0` | `L=1` | Tests whether deformable patches drift/zoom out or split onto distractors |
 | **3. DePatch + IDM** | `depatch`, `lambda_idm_l1 ∈ {1, 10, 100}` | `L=1` | Controllability-guided foveal patching |
 | **4. Matched Control** | `conv`, best `lambda_idm_l1` | `L=1` | Separates raw IDM gain from `DePatch + IDM` spatial foveation gain |
-| **5. Full H-JEPA** | `depatch`, `idm_levels=[1]`, best `lambda_idm_l1` | `L=2` | Tests whether Level-1 foveation compounds with hierarchical planning |
+| **5. Full H-JEPA** | `conv`, `conv + idm`, `depatch + idm` (`idm_levels=[1]`, best `lambda_idm_l1`) | `L=2` | Tests whether Level-1 foveation compounds with hierarchical planning against matched `L=2` controls |
 
 ---
 
@@ -19,15 +19,15 @@ The dynamics predictor, SIGReg, upper-level encoders (`l >= 2`), and test-time p
 - **`DeformablePatchEmbed`** ([h_jepa/models/depatch.py](h_jepa/models/depatch.py))
   - Fixed-token-count (`16×16 = 256` tokens) drop-in replacement for HuggingFace `ViTPatchEmbeddings`.
   - Lightweight `_OffsetNet` (stride-`P` stem + two `3×3` `GroupNorm + GELU` spatial context layers giving a `5×5` patch receptive field + **exact zero-initialized** `1×1` head) predicts bounded per-patch shifts (`±1.5` patches) and scales (`[0.5×, 2.0×]`).
-  - Samples a cell-centered `K×K` sub-grid per patch (`K=7` on `224×224`, `K=4` on `64×64`) via a single batched `F.grid_sample(..., mode="bilinear", padding_mode="border", align_corners=False)` in **`float32`** (AMP-safe under `bf16-mixed`, pure `bf16`, and `16-mixed`).
+  - Samples a cell-centered `K×K` sub-grid per patch (`K=7` on `224×224`, `K=4` on `64×64`) via batched `F.grid_sample(..., mode="bilinear", padding_mode="border", align_corners=False)` in **`float32`** (AMP-safe under `bf16-mixed`, pure `bf16`, and `16-mixed`), with differentiable **trilinear mipmap anti-aliasing** when zoom-out stride exceeds `2 px` and Step-0 variance-matched HF ViT projection init.
   - Adds a zero-initialized residual `geom_pos_mlp(eff_dx, eff_dy, log_sx, log_sy)` so Step 0 is an exact identity rigid grid.
   - Optimizes `offset_net` in its own AdamW parameter group scaled by `depatch_offset_lr_mult` (default `0.25×`).
 - **Level-1 IDM on Simulated Benchmarks** ([h_jepa/loss.py](h_jepa/loss.py), [h_jepa/hjepa_utils.py](h_jepa/hjepa_utils.py))
   - Reuses H-JEPA's `InverseDynamicsModel` / `InverseDynamicsLoss` (`concat` `[z_t, z_{t+1}]` or `delta` `z_{t+1} - z_t`), with `.detach()` strictly on the action target `a_t` so gradients flow cleanly into `offset_net`.
   - Targets the raw synchronously cropped stacked action `output["action_level1"]` (`dim = frameskip * action_dim`), taps `pixel_embed_1` when `use_proprio=true` (AntMaze) to prevent proprio shortcutting, preserves task-native `SIGReg` weights, and is ignored at test-time planning.
 - **Telemetry, Verification & Foveation Visualizer**
-  - Logs `pred_loss`, `sigreg_loss`, `idm_loss`, `depatch/mean_shift`, `depatch/mean_scale`, `depatch/min_scale`, `depatch/max_scale`, `depatch/offset_grad_norm`, and Roy & Vetterli effective rank (`erank`) of both pre-projector `[CLS]` (`H`) and post-projector latent (`Z`).
-  - [h_jepa/scripts/viz_depatch.py](h_jepa/scripts/viz_depatch.py) renders deformed patch boxes, spatial density heatmaps, side-by-side grids, and FourRoom **Foveation Concentration Scores** (controllable red agent vs. blue distractor vs. background).
+  - Logs `pred_loss`, `sigreg_loss`, `idm_loss`, `depatch/mean_shift`, `depatch/mean_scale`, `depatch/min_scale`, `depatch/max_scale`, `depatch/offset_grad_norm`, and uncentered **RankMe** / Roy & Vetterli effective rank (`erank`) of aligned pre-projector `[CLS]` (`H`), post-projector pixel (`pixel_embed_1` on AntMaze), and post-projector latent (`Z`).
+  - [h_jepa/scripts/viz_depatch.py](h_jepa/scripts/viz_depatch.py) renders deformed patch boxes, spatial density heatmaps, side-by-side grids, and FourRoom **Foveation Concentration Scores** (disjoint nearest-entity assignment & canonical-grid-normalized enrichment for controllable red agent vs. distractors vs. background).
 
 See [h_jepa/ARCHITECTURE.md](h_jepa/ARCHITECTURE.md) for model, training, and planner internals.
 
@@ -151,7 +151,8 @@ All new flags default to safe no-ops in `h_jepa/config/train/base/{fourroom,push
 | `...depatch_max_shift_patches` | `1.5` | Max per-axis shift bound in canonical patch units |
 | `...depatch_max_scale` | `2.0` | Scale range `[1/s, s]` (`[0.5×, 2.0×]`) |
 | `...depatch_offset_lr_mult` | `0.25` | AdamW LR multiplier for `offset_net` param group |
-| `...depatch_reg_weight` | `0.0` | Optional L2 penalty weight on `(dx, dy, log_sx, log_sy)` |
+| `...depatch_reg_weight` | `0.0` | Optional dimensionless bound-normalized L2 penalty weight on `(dx, dy, log_sx, log_sy)` |
+| `...depatch_anti_alias` | `true` | Trilinear 2× mipmap anti-aliasing when zoom-out sampling stride exceeds `2 px` |
 | `idm_levels` | `[]` | Levels enabling FoveaJEPA IDM (use `[1]` so `l >= 2` stays untouched) |
 | `lambda_idm_l1` | `0.0` | Level-1 IDM loss weight (sweep `1.0, 10.0, 100.0`) |
 | `idm_input_mode` | `"concat"` | `"concat"` (`[z_t, z_{t+1}]`) or `"delta"` (`z_{t+1} - z_t`) |
@@ -161,8 +162,9 @@ All new flags default to safe no-ops in `h_jepa/config/train/base/{fourroom,push
 
 ## 5) Upstream H-JEPA Reference & Acknowledgments
 
-FoveaJEPA is built directly on [H-JEPA](https://github.com/kevinghst/H-JEPA), [LeWorldModel](https://github.com/lucas-maes/le-wm), [stable-worldmodel](https://github.com/galilai-group/stable-worldmodel), and deformable patching inspired by [Deformable Patch-based Transformer (DPT)](https://arxiv.org/abs/2110.00775).
+FoveaJEPA is built directly on [H-JEPA](https://github.com/kevinghst/H-JEPA), [LeWorldModel](https://github.com/lucas-maes/le-wm), [stable-worldmodel](https://github.com/galilai-group/stable-worldmodel), and deformable patching inspired by [Deformable Patch-based Transformer (DPT)](https://arxiv.org/abs/2107.14467).
 
+- Theoretical references & literature mapping: [docs/THEORETICAL_REFERENCES.md](docs/THEORETICAL_REFERENCES.md)
 - Upstream paper benchmark numbers: [docs/RESULTS.md](docs/RESULTS.md)
 - SLURM cluster guide: [docs/SLURM.md](docs/SLURM.md)
 - Model & planner internals: [h_jepa/ARCHITECTURE.md](h_jepa/ARCHITECTURE.md)

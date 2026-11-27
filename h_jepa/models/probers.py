@@ -1,3 +1,11 @@
+"""MLP state probers for frozen-backbone representation evaluation.
+
+References:
+    - Alain & Bengio (2017), "Understanding Intermediate Layers Using Linear
+      Classifier Probes", ICLR 2017 Workshop (arXiv:1610.01644).
+    - Zhang et al. (2026), H-JEPA, arXiv:2610.06805, Sec. 4.
+"""
+
 from torch import nn
 
 from models.module import MLP

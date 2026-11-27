@@ -1,4 +1,18 @@
-"""Module Implementations for Transformer-based Models"""
+"""Module Implementations for Transformer-based World Models.
+
+References:
+    - Vaswani et al. (2017), "Attention Is All You Need", NeurIPS 2017
+      (arXiv:1706.03762) (scaled dot-product attention and Transformer blocks).
+    - Xiong et al. (2020), "On Layer Normalization in the Transformer
+      Architecture", ICML 2020 (arXiv:2002.04745) (Pre-LN residual structure).
+    - Peebles & Xie (2023), "Scalable Diffusion Models with Transformers" (DiT),
+      ICCV 2023 (arXiv:2212.09748), Sec. 3 (AdaLN-Zero modulation).
+    - Dao et al. (2022), "FlashAttention", NeurIPS 2022 (arXiv:2205.14135)
+      (PyTorch ``scaled_dot_product_attention``).
+    - Zhou et al. (2024), "DINO-WM", arXiv:2411.04983 (Conv1d action embedder).
+    - Maes et al. (2026), LeWorldModel (arXiv:2603.19312); Zhang et al. (2026),
+      H-JEPA (arXiv:2610.06805) (projector MLP, ResidualLatentMLP, CLSDecoder).
+"""
 
 from einops import rearrange
 import torch

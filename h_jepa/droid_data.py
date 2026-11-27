@@ -1,3 +1,13 @@
+"""DROID real-robot video clip reader and SO(3) delta-pose preprocessing.
+
+References:
+    - Khazatsky et al. (2024), "DROID: A Large-Scale In-The-Wild Robot
+      Manipulation Dataset", RSS 2024 (arXiv:2403.12945).
+    - Murray, Li & Sastry (1994), "A Mathematical Introduction to Robotic
+      Manipulation" (SO(3) relative rotation delta R_{t+1} R_t^T).
+    - Zhang et al. (2026), H-JEPA, arXiv:2610.06805, Sec. 5.
+"""
+
 import json
 from math import ceil
 import os

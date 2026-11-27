@@ -1,4 +1,15 @@
-"""JEPA Model Implementation"""
+"""JEPA Model Implementation.
+
+References:
+    - LeCun (2022), "A Path Towards Autonomous Machine Intelligence", OpenReview
+      (Joint-Embedding Predictive Architecture).
+    - Assran et al. (2023), "Self-Supervised Learning from Images with a
+      Joint-Embedding Predictive Architecture" (I-JEPA), CVPR 2023 (arXiv:2301.08243).
+    - Maes et al. (2026), "LeWorldModel: Stable End-to-End Joint-Embedding
+      Predictive Architecture from Pixels", arXiv:2603.19312.
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805.
+"""
 
 import torch
 import torch.nn.functional as F
@@ -65,11 +76,17 @@ class ProjectedEncoder(nn.Module):
 
     def encode_info(self, info, *, key: str, allow_cls_token: bool = True):
         x = rearrange(info[key].float(), "b t ... -> (b t) ...")
-        return {"embed": self(x, allow_cls_token=allow_cls_token)}
+        embed = self(x, allow_cls_token=allow_cls_token)
+        return {"embed": embed, "pre_proj": self.last_pre_proj}
 
 
 class FusionEncoder(nn.Module):
-    """Encode pixel/proprio streams and fuse them into the model embedding."""
+    """Encode pixel/proprio streams and fuse them into the model embedding.
+
+    References:
+        - Zhang et al. (2026), H-JEPA, arXiv:2610.06805 (multimodal pixel +
+          proprioception fusion encoder for Visual AntMaze).
+    """
 
     def __init__(
         self,
@@ -91,22 +108,26 @@ class FusionEncoder(nn.Module):
                 f"'{self.proprio_key}' is missing from input"
             )
 
-        pixel_embed = self.pixel_encoder.encode_info(
+        pixel_out = self.pixel_encoder.encode_info(
             info,
             key=key,
             allow_cls_token=allow_cls_token,
-        )["embed"]
+        )
+        pixel_embed = pixel_out["embed"]
         proprio_embed = self.proprio_encoder.encode_info(
             info,
             key=self.proprio_key,
             allow_cls_token=allow_cls_token,
         )["embed"]
         embed = self.projector(torch.cat([pixel_embed, proprio_embed], dim=-1))
-        return {
+        out = {
             "embed": embed,
             "pixel_embed": pixel_embed,
             "proprio_embed": proprio_embed,
         }
+        if pixel_out.get("pre_proj") is not None:
+            out["pre_proj"] = pixel_out["pre_proj"]
+        return out
 
 
 class ProjectedPredictor(nn.Module):
@@ -241,7 +262,11 @@ class JEPA(nn.Module):
                 )
                 chunked[info_key] = action_chunks
                 chunked["action_mask"] = action_mask
-            elif not info_key.startswith("action"):
+            elif (
+                not info_key.startswith("action")
+                and not info_key.startswith("latent_action")
+                and not info_key.startswith("pre_proj")
+            ):
                 chunked[info_key] = self._state_windows(
                     value,
                     starts=starts,
@@ -355,6 +380,7 @@ class JEPA(nn.Module):
             else:
                 latent_actions = self.action_encoder(info["action"], action_mask)
             self._update_latent_action_queue(latent_actions)
+            info["latent_action_0"] = latent_actions
             info["action_0"] = self.action_embed(latent_actions)
 
         return info

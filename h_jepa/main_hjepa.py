@@ -14,7 +14,12 @@ from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
-from hjepa_utils import build_hjepa_param_groups, create_world_model, hjepa_forward
+from hjepa_utils import (
+    build_hjepa_param_groups,
+    clip_grad_norm_per_level,
+    create_world_model,
+    hjepa_forward,
+)
 from utils import (
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
@@ -40,14 +45,23 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 class GradClipModule(spt.Module):
+    """Training module with optional per-level gradient norm clipping.
+
+    When ``grad_clip_per_level=True``, parameter groups belonging to the same
+    hierarchy level (e.g., ``level1`` and ``level1_depatch_offset``) are clipped
+    jointly under a single level norm budget so splitting DePatch offset
+    parameters into a separate LR group never inflates Level-1's clip budget.
+
+    References:
+        - Pascanu et al. (2013), "On the difficulty of training Recurrent Neural
+          Networks", ICML 2013 (arXiv:1211.5063) (global/group gradient clipping).
+        - Zhang et al. (2026), H-JEPA, arXiv:2610.06805 (per-level clipping).
+    """
+
     def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
         if not self._train_cfg.get("grad_clip_per_level", False):
             return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
-        # grad_clip_per_level: each param group (level{N}) gets its own norm budget.
-        for group in optimizer.param_groups:
-            params = [p for p in group["params"] if p.grad is not None]
-            if params:
-                torch.nn.utils.clip_grad_norm_(params, float(gradient_clip_val))
+        clip_grad_norm_per_level(optimizer, float(gradient_clip_val))
 
 
 class ResumableManager(spt.Manager):
@@ -212,7 +226,8 @@ def run(cfg):
     val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
     val_cfg["shuffle"] = True
     val_cfg["drop_last"] = False
-    val = DataLoader(val_dataset, **val_cfg)
+    val_gen = torch.Generator().manual_seed(cfg.seed)
+    val = DataLoader(val_dataset, **val_cfg, generator=val_gen)
 
     ##############################
     ##       model / optim      ##
@@ -242,12 +257,16 @@ def run(cfg):
                 module,
             )
 
+    # LinearWarmupCosineAnnealingLR (Loshchilov & Hutter, ICLR 2017; Goyal et al., 2017):
+    # when warmup_ratio is set, warmup_steps/max_steps are in optimizer steps, so the
+    # scheduler must step every optimizer step rather than once per epoch.
+    scheduler_interval = "step" if warmup_ratio is not None else "epoch"
     for model_name in models.keys():
         optimizers[f"{model_name}_opt"] = {
             "modules": str(model_name),
             "optimizer": hjepa_optimizer,
             "scheduler": scheduler,
-            "interval": "epoch",
+            "interval": scheduler_interval,
         }
 
     data_module = spt.data.DataModule(train=train, val=val)

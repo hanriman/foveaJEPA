@@ -1,3 +1,12 @@
+"""Solver protocols and shrinking-horizon MPC scheduling utilities.
+
+References:
+    - Mayne et al. (2000), "Constrained Model Predictive Control: Stability and
+      Optimality", Automatica 36(6), 789–814 (shrinking-horizon MPC).
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 3.3.
+"""
+
 import math
 from typing import Any, Protocol, runtime_checkable
 

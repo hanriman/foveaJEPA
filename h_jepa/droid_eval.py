@@ -1,5 +1,12 @@
 """Offline DROID planning eval on the 16 curated waypoint clips (5 fps, goal window 36), run by eval.py.
 
+References:
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 5 / Fig. 9b.
+    - Eiter & Mannila (1994), "Computing Discrete Fréchet Distance", TU Wien
+      Tech. Report CD-TR 94/64.
+    - Khazatsky et al. (2024), DROID, RSS 2024 (arXiv:2403.12945).
+
 Each clip is planned start -> goal in one open-loop call and scored against the
 ground-truth actions:
   * ATE: net-displacement L1 of the planned vs GT delta-pose sums; the headline is

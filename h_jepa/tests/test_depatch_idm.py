@@ -565,3 +565,246 @@ def test_model_object_callback_epoch_interval_zero(tmp_path):
     trainer_end = SimpleNamespace(is_global_zero=True, current_epoch=1, max_epochs=2)
     cb.on_train_epoch_end(trainer_end, pl_module)
     assert (tmp_path / "test_model_object.ckpt").exists()
+
+
+# ---------------------------------------------------------------------------
+# Audit Regression Tests (F1 - F11)
+# ---------------------------------------------------------------------------
+
+
+def test_effective_rank_detects_constant_plus_noise_collapse():
+    """F1: Uncentered RankMe must detect constant-vector + tiny-noise collapse (erank ≈ 1)."""
+    torch.manual_seed(10)
+    const = torch.randn(1, 64) * 5.0
+    collapsed = const.expand(256, -1) + 1e-4 * torch.randn(256, 64)
+    er_uncentered = float(compute_effective_rank(collapsed))
+    er_centered = float(compute_effective_rank(collapsed, center=True))
+    assert er_uncentered < 1.15, f"Uncentered RankMe failed to detect collapse: {er_uncentered}"
+    assert er_centered > 40.0, "Sanity check: mean-centering masks constant collapse"
+
+
+def test_effective_rank_l2_and_antmaze_alignment():
+    """F1: pre_proj_1 is cropped synchronously on L=2 and AntMaze logs pixel erank."""
+    torch.manual_seed(11)
+    cfg_l2 = _make_sim_cfg(
+        num_levels=2,
+        img_size=64,
+        patch_size=4,
+        patch_type="depatch",
+        depatch_sample_k=4,
+    )
+    model_l2, losses_l2 = create_world_model(cfg_l2)
+    harness_l2 = _DummyModule(model_l2, losses_l2)
+    batch_l2 = {
+        "pixels_level1": torch.randn(4, 7, 3, 64, 64),
+        "action_level1": torch.randn(4, 7, 10),
+    }
+    out_l2 = hjepa_forward(harness_l2, batch_l2, "train", cfg_l2, normalize_batch=lambda b: None)
+    assert out_l2["pre_proj_1"].shape[:2] == out_l2["embed_1"].shape[:2] == (4, 4)
+
+    cfg_ant = _make_sim_cfg(
+        num_levels=1,
+        img_size=64,
+        patch_size=4,
+        patch_type="depatch",
+        depatch_sample_k=4,
+        use_proprio=True,
+    )
+    model_ant, losses_ant = create_world_model(cfg_ant)
+    harness_ant = _DummyModule(model_ant, losses_ant)
+    batch_ant = {
+        "pixels_level1": torch.randn(4, 4, 3, 64, 64),
+        "proprio_level1": torch.randn(4, 4, 27),
+        "action_level1": torch.randn(4, 4, 40),
+    }
+    hjepa_forward(harness_ant, batch_ant, "train", cfg_ant, normalize_batch=lambda b: None)
+    assert "train/erank/post_proj_pixel_level1" in harness_ant.logged
+    assert "train/erank/post_proj_level1" in harness_ant.logged
+    assert "train/erank/pre_proj_level1" in harness_ant.logged
+
+
+def test_step0_init_parity_and_antialias_mipmap():
+    """F3: Variance-matched HF ViT init at Step 0 + differentiable mipmap anti-aliasing."""
+    torch.manual_seed(12)
+    vit_conv = create_hf_vit(size="tiny", patch_size=14, image_size=224, patch_type="conv")
+    vit_dep = create_hf_vit(
+        size="tiny",
+        patch_size=14,
+        image_size=224,
+        patch_type="depatch",
+        depatch_sample_k=7,
+        depatch_anti_alias=True,
+    )
+    dep = vit_dep.embeddings.patch_embeddings
+    assert torch.allclose(dep.projection.bias, torch.zeros_like(dep.projection.bias))
+    # Weight std should be ~ 0.02 * (14 / 7) = 0.04
+    assert 0.035 < float(dep.projection.weight.std()) < 0.045
+
+    # Smooth constant-patch image: Step-0 output std matches Conv2d within ~15%
+    smooth = torch.randn(8, 3, 16, 16).repeat_interleave(14, dim=2).repeat_interleave(14, dim=3)
+    std_conv = float(vit_conv.embeddings.patch_embeddings(smooth).std())
+    std_dep = float(dep(smooth).std())
+    assert abs(std_dep - std_conv) / std_conv < 0.15
+
+    # At Step 0 (sx=sy=1, stride=2px), anti_alias=True is identical to anti_alias=False
+    dep_no_aa = DeformablePatchEmbed(
+        image_size=224, patch_size=14, in_chans=3, embed_dim=192, sample_k=7, anti_alias=False
+    )
+    dep_no_aa.load_state_dict(dep.state_dict())
+    x = torch.randn(2, 3, 224, 224)
+    assert torch.allclose(dep(x), dep_no_aa(x), atol=1e-6)
+
+    # Under 2x zoom-out (stride=4px > 2px), anti_alias activates with finite gradients
+    with torch.no_grad():
+        dep.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 2.0, 2.0]))
+        dep_no_aa.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 2.0, 2.0]))
+    out_aa = dep(x)
+    out_no_aa = dep_no_aa(x)
+    assert not torch.allclose(out_aa, out_no_aa, atol=1e-4)
+    out_aa.pow(2).mean().backward()
+    for name, p in dep.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+
+
+def test_depatch_reg_loss_grid_invariance_and_balance():
+    """F8: Bound-normalized reg_loss is grid-size invariant and balanced across shift/scale."""
+    dp16 = DeformablePatchEmbed(image_size=64, patch_size=4, embed_dim=32, sample_k=4, reg_weight=1.0)
+    dp8 = DeformablePatchEmbed(image_size=64, patch_size=8, embed_dim=32, sample_k=4, reg_weight=1.0)
+    x = torch.randn(2, 3, 64, 64)
+
+    # Pure shift bias = 0.5 vs pure scale bias = 0.5 must give identical reg_loss across grids
+    with torch.no_grad():
+        dp16.offset_net.head.bias.copy_(torch.tensor([0.5, 0.0, 0.0, 0.0]))
+        dp8.offset_net.head.bias.copy_(torch.tensor([0.5, 0.0, 0.0, 0.0]))
+    dp16(x)
+    reg_shift_16 = float(dp16.pop_reg_loss())
+    dp8(x)
+    reg_shift_8 = float(dp8.pop_reg_loss())
+
+    with torch.no_grad():
+        dp16.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 0.5, 0.0]))
+    dp16(x)
+    reg_scale_16 = float(dp16.pop_reg_loss())
+
+    assert reg_shift_16 == pytest.approx(reg_shift_8, rel=1e-5)
+    assert reg_shift_16 == pytest.approx(reg_scale_16, rel=1e-5)
+
+
+def test_sigreg_float32_under_fp16_and_bf16():
+    """F6: SIGReg runs in float32 safely under bf16 autocast, pure bf16, and fp16."""
+    from loss import SIGReg
+
+    torch.manual_seed(13)
+    sigreg = SIGReg(knots=17, num_proj=64)
+
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        z = torch.randn(4, 16, 32, dtype=dtype, requires_grad=True)
+        val = sigreg(z)
+        assert val.dtype == torch.float32
+        assert torch.isfinite(val)
+        val.backward()
+        assert z.grad is not None and torch.isfinite(z.grad).all()
+
+    z_ac = torch.randn(4, 16, 32, requires_grad=True)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        val_ac = sigreg(z_ac)
+    assert val_ac.dtype == torch.float32 and torch.isfinite(val_ac)
+    val_ac.backward()
+    assert z_ac.grad is not None and torch.isfinite(z_ac.grad).all()
+
+
+def test_level2_idm_on_simulated_config():
+    """F7: Enabling IDM at level 2 on simulated L=2 configs targets latent_action_2 cleanly."""
+    torch.manual_seed(14)
+    cfg = _make_sim_cfg(
+        num_levels=2,
+        img_size=64,
+        patch_size=4,
+        patch_type="depatch",
+        depatch_sample_k=4,
+        idm_levels=[1, 2],
+        lambda_idm_l1=5.0,
+    )
+    cfg.level2.idm_coeff = 2.0
+    model, losses = create_world_model(cfg)
+    assert hasattr(model.get_level(1), "idm_loss_fn")
+    assert hasattr(model.get_level(2), "idm_loss_fn")
+    assert model.get_level(2).idm_loss_fn.idm.model[-1].out_features == 4
+
+    harness = _DummyModule(model, losses)
+    batch = {
+        "pixels_level1": torch.randn(4, 7, 3, 64, 64),
+        "action_level1": torch.randn(4, 7, 10),
+    }
+    out = hjepa_forward(harness, batch, "train", cfg, normalize_batch=lambda b: None)
+    assert "train/idm_loss_level2" in harness.logged
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+
+
+def test_grad_clip_per_level_groups_depatch_with_level1():
+    """F11: level1 and level1_depatch_offset share one Level-1 gradient norm budget."""
+    from hjepa_utils import clip_grad_norm_per_level
+
+    p_main = torch.nn.Parameter(torch.zeros(4))
+    p_off = torch.nn.Parameter(torch.zeros(4))
+    p_l2 = torch.nn.Parameter(torch.zeros(4))
+    p_main.grad = torch.ones(4) * 3.0
+    p_off.grad = torch.ones(4) * 4.0
+    p_l2.grad = torch.ones(4) * 5.0
+
+    opt = torch.optim.SGD(
+        [
+            {"params": [p_main], "lr": 1e-3, "name": "level1"},
+            {"params": [p_off], "lr": 2.5e-4, "name": "level1_depatch_offset"},
+            {"params": [p_l2], "lr": 1e-4, "name": "level2"},
+        ]
+    )
+
+    clip_grad_norm_per_level(opt, max_norm=1.0)
+    l1_total_norm = torch.sqrt((p_main.grad**2).sum() + (p_off.grad**2).sum()).item()
+    l2_total_norm = torch.sqrt((p_l2.grad**2).sum()).item()
+    assert l1_total_norm == pytest.approx(1.0, rel=1e-5)
+    assert l2_total_norm == pytest.approx(1.0, rel=1e-5)
+
+
+def test_viz_depatch_non_fourroom_guard_and_canonical_enrichment():
+    """F2: Non-FourRoom gating, exact 1.0x canonical enrichment, and disjoint overlap partition."""
+    import numpy as np
+    from scripts.viz_depatch import (
+        _canonical_boxes,
+        _resolve_env_mode,
+        compute_foveation_concentration,
+    )
+
+    assert _resolve_env_mode("auto", "visual_antmaze_medium_stitch_val", {"pixels", "action", "xy"}) == "none"
+    assert _resolve_env_mode("auto", "pusht_expert_val", {"pixels", "action", "state"}) == "none"
+    assert _resolve_env_mode("auto", "fourroom_tp35_d1_val", {"pixels", "action", "xy", "distractor0_xy"}) == "fourroom"
+
+    boxes = _canonical_boxes(batch_size=3, grid_size=16)
+
+    # Non-FourRoom mode (agent_xy=None, distractor_xy=None) still reports global geometry stats
+    stats_none = compute_foveation_concentration(boxes, img_size=64, agent_xy=None, distractor_xy=None)
+    assert stats_none["by_radius_px"] == {}
+    assert stats_none["global_mean_shift_patches"] == pytest.approx(0.0, abs=1e-6)
+    assert stats_none["global_mean_linear_scale"] == pytest.approx(1.0, abs=1e-6)
+
+    # Overlapping agent + multi-distractor near image border:
+    # 1) disjoint masks must sum to 1.0; 2) canonical rigid grid must have exact 1.00x enrichment
+    agent_xy = np.array([[20.0, 20.0], [100.0, 100.0], [200.0, 200.0]], dtype=np.float32)
+    dist_xy = np.array(
+        [
+            [[25.0, 22.0], [150.0, 150.0]],
+            [[105.0, 102.0], [np.nan, np.nan]],
+            [[195.0, 198.0], [50.0, 50.0]],
+        ],
+        dtype=np.float32,
+    )
+    stats_fr = compute_foveation_concentration(
+        boxes, img_size=224, agent_xy=agent_xy, distractor_xy=dist_xy, radii_px=(14.0, 28.0)
+    )
+    for r_key in ("r14", "r28"):
+        r = stats_fr["by_radius_px"][r_key]
+        total = r["agent_patch_frac"] + r["distractor_patch_frac"] + r["bg_patch_frac"]
+        assert total == pytest.approx(1.0, abs=1e-6)
+        assert r["agent_foveation_enrichment"] == pytest.approx(1.0, abs=1e-6)

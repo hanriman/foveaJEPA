@@ -1,3 +1,13 @@
+"""Temporal sequence encoders for hierarchical macro-action and state chunk pooling.
+
+References:
+    - Vaswani et al. (2017), Transformer, NeurIPS 2017 (arXiv:1706.03762).
+    - Dosovitskiy et al. (2021), ViT, ICLR 2021 (arXiv:2010.11929) (CLS pooling).
+    - Zhou et al. (2024), DINO-WM, arXiv:2411.04983 (per-step linear projection).
+    - Zhang et al. (2026), H-JEPA, arXiv:2610.06805, Sec. 3 (action_encoder and
+      temporal window pooling for upper hierarchy levels).
+"""
+
 import torch
 import torch.nn as nn
 

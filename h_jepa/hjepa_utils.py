@@ -1,3 +1,19 @@
+"""World-model construction, training step, optimizer grouping, and RankMe telemetry.
+
+References:
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 3–4.
+    - Maes et al. (2026), "LeWorldModel: Stable End-to-End Joint-Embedding
+      Predictive Architecture from Pixels", arXiv:2603.19312, Sec. 3.
+    - Roy & Vetterli (2007), "The effective rank: A measure of effective
+      dimensionality", EUSIPCO 2007, Def. 1.
+    - Garrido et al. (2023), "RankMe: Assessing the Downstream Performance of
+      Pretrained Self-Supervised Representations by Their Rank", ICML 2023
+      (arXiv:2210.02885), Sec. 3, Eq. (1)–(2).
+    - Zhu et al. (2021), "Deformable DETR", ICLR 2021 (arXiv:2010.04159),
+      Sec. 4.1 (lower LR multiplier for sampling-offset parameters).
+"""
+
 import torch
 from torch.nn import functional as F
 
@@ -24,18 +40,37 @@ def _get_pre_proj_hidden(jepa) -> torch.Tensor | None:
 
 
 @torch.no_grad()
-def compute_effective_rank(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-    """Roy & Vetterli (2007) effective rank on mean-centered (N, D) features."""
+def compute_effective_rank(
+    x: torch.Tensor,
+    *,
+    center: bool = False,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Effective rank (Roy & Vetterli, 2007) / RankMe (Garrido et al., 2023).
+
+    Computes ``exp(-sum_k p_k log p_k)`` over normalized singular values
+    ``p_k = sigma_k(Z) / ||sigma(Z)||_1`` of ``Z`` reshaped to ``(N, D)``.
+
+    Defaults to **uncentered** SVD (``center=False``) per RankMe Eq. (1)–(2) so
+    that constant-vector collapse (``z_i = c + 1e-4 * noise``) yields
+    ``erank ≈ 1.0`` rather than cancelling ``c`` and falsely reporting full rank.
+
+    References:
+        - Roy & Vetterli (2007), EUSIPCO 2007, Def. 1.
+        - Garrido et al. (2023), RankMe, ICML 2023 (arXiv:2210.02885), Eq. (1)–(2).
+    """
     mat = x.detach().float().reshape(-1, x.size(-1))
     if mat.size(0) < 2 or mat.size(1) < 2:
         return mat.new_tensor(1.0)
-    mat = mat - mat.mean(dim=0, keepdim=True)
+    if center:
+        mat = mat - mat.mean(dim=0, keepdim=True)
     s = torch.linalg.svdvals(mat)
     s_sum = s.sum()
     if s_sum <= eps:
         return mat.new_tensor(0.0)
-    p = s / s_sum
-    entropy = -(p * torch.log(p.clamp_min(eps))).sum()
+    p = s / s_sum + eps
+    p = p / p.sum()
+    entropy = -(p * torch.log(p)).sum()
     return torch.exp(entropy)
 
 
@@ -229,11 +264,17 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         idm_coeff, _, _ = resolve_level_idm_cfg(cfg, level)
         if idm_coeff > 0:
             if level == 1 and level_cfg.wm.get("use_proprio", False):
+                # Tap pixel_embed_1 on proprio-enabled envs (AntMaze) so IDM cannot
+                # shortcut through proprioception. Note: predicting 5-step joint torques
+                # from 64x64 pixels alone is partially observable (Pathak et al., 2017;
+                # Lamb et al., 2023).
                 idm_emb = output["pixel_embed_1"]
             else:
                 idm_emb = emb
             if level == 1 and "action_level1" in output:
                 idm_action = output["action_level1"]
+            elif level > 1 and f"latent_action_{level}" in output:
+                idm_action = output[f"latent_action_{level}"]
             else:
                 idm_action = act_emb
             idm_loss = jepa.idm_loss_fn(idm_emb, idm_action)
@@ -271,7 +312,15 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         telemetry[f"{stage}/depatch/min_scale"] = m["min_scale"]
         telemetry[f"{stage}/depatch/max_scale"] = m["max_scale"]
     telemetry[f"{stage}/erank/post_proj_level1"] = compute_effective_rank(output["embed_1"])
-    pre_proj_l1 = _get_pre_proj_hidden(jepa_l1)
+    if cfg.level1.wm.get("use_proprio", False) and "pixel_embed_1" in output:
+        telemetry[f"{stage}/erank/post_proj_pixel_level1"] = compute_effective_rank(
+            output["pixel_embed_1"]
+        )
+    pre_proj_l1 = (
+        output["pre_proj_1"]
+        if "pre_proj_1" in output
+        else _get_pre_proj_hidden(jepa_l1)
+    )
     if pre_proj_l1 is not None:
         telemetry[f"{stage}/erank/pre_proj_level1"] = compute_effective_rank(pre_proj_l1)
 
@@ -434,8 +483,12 @@ def create_world_model(cfg):
                 idm_action_dim = int(cfg.data.dataset.level1.frameskip) * int(
                     cfg.level1.wm.action_dim
                 )
-            else:
+            elif "action_encoder" in level_cfg and "output_dim" in level_cfg.action_encoder:
+                idm_action_dim = int(level_cfg.action_encoder.output_dim)
+            elif "action_dim" in level_cfg.predictor:
                 idm_action_dim = int(level_cfg.predictor.action_dim)
+            else:
+                idm_action_dim = int(embed_dim)
             jepa.idm_loss_fn = InverseDynamicsLoss(
                 InverseDynamicsModel(
                     state_dim=idm_state_dim,
@@ -524,3 +577,25 @@ def build_hjepa_param_groups(model, cfg) -> list[dict]:
             )
 
     return param_groups
+
+
+def clip_grad_norm_per_level(optimizer, max_norm: float) -> None:
+    """Clip gradient L2 norm jointly per hierarchy level across optimizer param groups.
+
+    Sub-groups sharing a level prefix (e.g., ``level1`` and
+    ``level1_depatch_offset``) share one level norm budget rather than receiving
+    separate budgets.
+
+    References:
+        - Pascanu et al. (2013), ICML 2013 (arXiv:1211.5063).
+        - Zhang et al. (2026), H-JEPA, arXiv:2610.06805.
+    """
+    by_level: dict[str, list[torch.nn.Parameter]] = {}
+    for idx, group in enumerate(optimizer.param_groups):
+        name = str(group.get("name", f"group_{idx}"))
+        level_key = name.split("_", 1)[0] if name.startswith("level") else name
+        params = [p for p in group["params"] if p.grad is not None]
+        if params:
+            by_level.setdefault(level_key, []).extend(params)
+    for params in by_level.values():
+        torch.nn.utils.clip_grad_norm_(params, float(max_norm))

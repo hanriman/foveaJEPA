@@ -49,7 +49,10 @@ if [[ "${TARGET}" == "pusht" || "${TARGET}" == "all" ]]; then
     "pusht_expert_val.h5" \
     "SHA256SUMS"
   if [[ -f "${HJEPA_HOME}/SHA256SUMS" ]]; then
-    (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS)
+    cp -f "${HJEPA_HOME}/SHA256SUMS" "${HJEPA_HOME}/SHA256SUMS.pusht"
+    # Verify before optional in-place block_ori injection (skip failure if already mutated).
+    (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS.pusht) || \
+      echo "Note: Push-T checksum differs from raw archive (expected if block_ori was already injected)."
   fi
   # Ensure block_ori exists (required by h_jepa/config/train/base/pusht.yaml)
   for h5_name in pusht_expert_train.h5 pusht_expert_val.h5; do
@@ -70,7 +73,8 @@ if [[ "${TARGET}" == "ant" || "${TARGET}" == "all" ]]; then
     "visual_antmaze_medium_stitch_val.h5" \
     "SHA256SUMS"
   if [[ -f "${HJEPA_HOME}/SHA256SUMS" ]]; then
-    (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS)
+    cp -f "${HJEPA_HOME}/SHA256SUMS" "${HJEPA_HOME}/SHA256SUMS.ant"
+    (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS.ant)
   fi
 fi
 

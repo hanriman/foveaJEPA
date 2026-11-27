@@ -1,3 +1,11 @@
+"""Latent MLP and identity encoder builders for upper hierarchy levels.
+
+References:
+    - Zhang et al. (2026), "H-JEPA: End-to-End Learning of Hierarchical World
+      Models for Visual Planning", arXiv:2610.06805, Sec. 3 (H-JEPA latent MLP
+      vs. HWM identity upper encoders).
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping

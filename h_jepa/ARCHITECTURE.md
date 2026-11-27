@@ -378,22 +378,23 @@ pixel_values (B, 3, H, W)
 ```
 
 Key invariants:
-- **Step-0 identity:** Both `_OffsetNet.head` and `geom_pos_mlp[-1]` are exact zero-initialized, and the `K×K` sub-grid is cell-centered in `[-1 + 1/K, 1 - 1/K]`, yielding an exact uniform rigid grid at Step 0.
-- **Mixed-precision safety:** Coordinate transforms and `F.grid_sample` disable AMP autocast locally and execute in `float32` (portable across CUDA, CPU, and MPS), then cast back to match projection weights under `bf16-mixed`, pure `bf16`, and `16-mixed`.
-- **Optimizer param group:** `hjepa_utils.build_hjepa_param_groups` isolates `offset_net.parameters()` into `level1_depatch_offset` with `lr = level1.lr * depatch_offset_lr_mult` (default `0.25`).
+- **Step-0 identity & init parity:** Both `_OffsetNet.head` and `geom_pos_mlp[-1]` are exact zero-initialized, `projection` uses variance-matched HF ViT initialization (`std = 0.02 * sqrt(P_h * P_w) / K`, zero bias), and the `K×K` sub-grid is cell-centered in `[-1 + 1/K, 1 - 1/K]`, yielding an exact uniform rigid grid at Step 0.
+- **Anti-aliasing & mixed-precision safety:** Coordinate transforms, `F.grid_sample`, and trilinear 2× mipmap anti-aliasing (Williams, 1983; active only when zoom-out stride `> 2 px`, no-op at Step 0) disable AMP autocast locally and execute in `float32` (portable across CUDA, CPU, and MPS), then cast back to match projection weights under `bf16-mixed`, pure `bf16`, and `16-mixed`.
+- **Optimizer param group & clipping:** `hjepa_utils.build_hjepa_param_groups` isolates `offset_net.parameters()` into `level1_depatch_offset` with `lr = level1.lr * depatch_offset_lr_mult` (default `0.25`), while `GradClipModule` clips `level1` and `level1_depatch_offset` jointly under one Level-1 norm budget when `grad_clip_per_level=true`.
 - **Clean serialization:** `DeformablePatchEmbed.__getstate__` and `ProjectedEncoder.__getstate__` strip transient batch caches (`last_patch_boxes`, `last_metrics`, `_last_reg_loss`, `last_pre_proj`) so `ModelObjectCallBack`'s `torch.save` never pickles stale batch tensors or autograd graphs.
 
 ### 4.2 Level-1 Inverse Dynamics Modeling (`loss.py`, `hjepa_utils.py`)
 
 `resolve_level_idm_cfg` supports both FoveaJEPA top-level flags (`idm_levels`, `lambda_idm_l1`, `idm_input_mode`, `idm_hidden_dim`) and upstream DROID per-level fields (`levelN.idm_coeff`, `levelN.idm.hidden_dim`):
-- **Action target:** At Level 1, `idm_loss_fn` predicts the raw, synchronously cropped stacked action `output["action_level1"]` (`dim = frameskip * action_dim`: `10` on FourRoom/Push-T, `25` on Cube, `40` on AntMaze, `7` on DROID) rather than the trainable `Embedder` latent `action_1`. Only the target action is detached (`target.detach()`), so `L_idm` backpropagates directly through `z_t, z_{t+1}` → ViT → `DePatch.offset_net`.
+- **Action target:** At Level 1, `idm_loss_fn` predicts the raw, synchronously cropped stacked action `output["action_level1"]` (`dim = frameskip * action_dim`: `10` on FourRoom/Push-T, `25` on Cube, `40` on AntMaze, `7` on DROID) rather than the trainable `Embedder` latent `action_1`. At Level `>= 2`, IDM targets the pre-embedder latent macro-action `output["latent_action_N"]` (`dim = action_encoder.output_dim`). Only the target action is detached (`target.detach()`), so `L_idm` backpropagates directly through `z_t, z_{t+1}` → ViT → `DePatch.offset_net`.
 - **Proprio-safe feature tap:** On `use_proprio=true` environments (Visual AntMaze), Level-1 IDM taps `output["pixel_embed_1"]` instead of fused `embed_1` so IDM cannot shortcut through proprioception.
 - **Training-only:** `idm_loss_fn` is never called during `JEPA.rollout`, `JEPA.get_cost`, or `HierarchicalSolver.solve`.
 
 ### 4.3 Training Telemetry & Foveation Inspection
 
 Every step logs:
-- Standard losses: `pred_loss_level1`, `sigreg_loss_level1`, `idm_loss_level1`, optional `depatch_reg_loss_level1`.
+- Standard losses: `pred_loss_level1`, `sigreg_loss_level1`, `idm_loss_level1`, optional `depatch_reg_loss_level1` (bound-normalized, grid-size invariant).
 - DePatch geometry & gradients: `depatch/mean_shift` (in canonical patch units), `depatch/mean_scale`, `depatch/min_scale`, `depatch/max_scale`, and `train/depatch/offset_grad_norm` (via `DePatchGradNormCallback`).
-- Representation rank: Roy & Vetterli effective rank `erank/pre_proj_level1` (`[CLS]` `H`) and `erank/post_proj_level1` (`Z`).
-- Post-hoc inspection: `scripts/viz_depatch.py` extracts `last_patch_boxes` from saved checkpoints to plot patch-box overlays, spatial density heatmaps, and FourRoom Foveation Concentration Scores.
+- Representation rank: Uncentered **RankMe** (Garrido et al., ICML 2023) / Roy & Vetterli (2007) effective rank `erank/pre_proj_level1` (aligned cropped `[CLS]` `H`), `erank/post_proj_pixel_level1` (`pixel_embed_1` when `use_proprio=true`), and `erank/post_proj_level1` (`Z`).
+- Post-hoc inspection: `scripts/viz_depatch.py` extracts `last_patch_boxes` from saved checkpoints to plot patch-box overlays, spatial density heatmaps, and FourRoom Foveation Concentration Scores (auto-gated to FourRoom datasets, with disjoint nearest-entity partitioning and exact canonical-grid enrichment).
+- Full literature mapping: see [`docs/THEORETICAL_REFERENCES.md`](../docs/THEORETICAL_REFERENCES.md).

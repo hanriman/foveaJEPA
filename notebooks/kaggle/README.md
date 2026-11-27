@@ -31,3 +31,8 @@ In Cell 1, adjust:
 - `LIMIT_VAL_BATCHES = None` (default `50`)
 - `MAX_EPOCHS = 10` (Push-T) or `7` (AntMaze `L=1`) / `5` (AntMaze `L=2`)
 - `NUM_EVAL = 50` (default `10`)
+
+> **Important methodological note for benchmark comparisons:**
+> - **SIGReg batch-size scaling:** The Push-T Kaggle notebooks default to `BATCH_SIZE = 64` (to fit comfortably on 16 GB T4/P100 GPUs) vs. the paper's `BATCH_SIZE = 128`. Because `SIGReg` multiplies the Epps-Pulley statistic by global batch size `n`, `BATCH_SIZE = 64` halves the effective `SIGReg` gradient strength relative to `BATCH_SIZE = 128`. Always keep `BATCH_SIZE` identical across compared arms (`conv`, `depatch`, `conv_idm`, `depatch_idm`), and use `BATCH_SIZE = 128` for paper-scale reproductions.
+> - **Planner sample count:** `pusht_lewm_l1.ipynb` defaults to `EVAL_NUM_SAMPLES = 200` (vs. `800` in `pusht_flat.yaml`) for fast T4 runs; set `EVAL_NUM_SAMPLES = None` for full benchmark evaluation.
+> - **Visualizer entity mode:** `viz_depatch.py` automatically disables FourRoom agent/distractor concentration scoring on Push-T and AntMaze (`--env-mode none`), reporting global DePatch shift/scale stats and visual overlays only.

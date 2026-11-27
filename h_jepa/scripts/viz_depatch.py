@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Visualize DePatch foveation boxes/heatmaps and compute FourRoom Foveation Concentration Scores.
+"""Visualize DePatch foveation boxes/heatmaps and compute Foveation Concentration Scores.
+
+Theoretical References:
+    - Chen et al. (2021), "DPT: Deformable Patch-based Transformer for Visual
+      Recognition", ACM MM 2021 (arXiv:2107.14467) (deformable patch boxes).
+    - Jaderberg et al. (2015), "Spatial Transformer Networks", NeurIPS 2015
+      (arXiv:1506.02025) (bilinear ``align_corners=False`` normalized-to-pixel
+      mapping ``x_px = (x_norm + 1) * W / 2 - 0.5``).
+    - Parzen (1962), "On Estimation of a Probability Density Function and Mode",
+      Annals of Mathematical Statistics 33(3); Silverman (1986), "Density
+      Estimation for Statistics and Data Analysis" (Gaussian KDE heatmaps).
+    - FoveaJEPA Foveation Concentration & Canonical-Grid Enrichment (original
+      diagnostic; see ``docs/THEORETICAL_REFERENCES.md``).
 
 Examples:
   # Synthetic smoke test (no dataset or checkpoints needed):
@@ -16,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -69,12 +82,12 @@ def _canonical_boxes(batch_size: int, grid_size: int = 16) -> np.ndarray:
 
 
 def _norm_to_px(coord_norm: np.ndarray, size: int) -> np.ndarray:
-    """Convert grid_sample align_corners=False normalized [-1, 1] coords to pixel coords."""
+    """Convert PyTorch ``grid_sample(align_corners=False)`` coords in [-1, 1] to pixel indices."""
     return (coord_norm + 1.0) * (size * 0.5) - 0.5
 
 
 def _detect_color_centroid(rgb_u8: np.ndarray, target_rgb: np.ndarray, threshold: float = 90.0) -> np.ndarray | None:
-    """Fallback RGB color-mask centroid (x, y) in pixels when GT xy is unavailable."""
+    """Fallback RGB color-mask centroid (x, y) in pixels when GT FourRoom xy is unavailable."""
     img = rgb_u8.astype(np.float32)
     dist = np.linalg.norm(img - target_rgb[None, None, :], axis=-1)
     mask = dist < threshold
@@ -82,6 +95,80 @@ def _detect_color_centroid(rgb_u8: np.ndarray, target_rgb: np.ndarray, threshold
         return None
     ys, xs = np.nonzero(mask)
     return np.array([float(xs.mean()), float(ys.mean())], dtype=np.float32)
+
+
+def _resolve_env_mode(
+    env_mode: str,
+    dataset_name: str,
+    available_keys: set[str],
+) -> str:
+    """Resolve entity-concentration mode: 'fourroom' or 'none'.
+
+    Prevents non-FourRoom datasets (e.g., Visual AntMaze where 'xy' is in MuJoCo
+    world meters, or Push-T where blue RGB matches the T-block/agent) from
+    producing invalid FourRoom Foveation Concentration metrics.
+    """
+    mode = str(env_mode).lower()
+    if mode in ("fourroom", "none"):
+        return mode
+    if mode != "auto":
+        raise ValueError(f"Invalid env_mode '{env_mode}'. Choose from ('auto', 'fourroom', 'none')")
+    has_distractor_key = any(re.fullmatch(r"distractor\d+_xy", k) for k in available_keys)
+    if "fourroom" in dataset_name.lower() or has_distractor_key:
+        return "fourroom"
+    return "none"
+
+
+def _normalize_distractor_xy(distractor_xy: np.ndarray | None, batch_size: int) -> np.ndarray | None:
+    """Normalize distractor coords to shape [B, M, 2] (accepts [B, 2] or [B, M, 2])."""
+    if distractor_xy is None:
+        return None
+    arr = np.asarray(distractor_xy, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr[:, None, :]
+    if arr.ndim != 3 or arr.shape[0] != batch_size or arr.shape[2] != 2:
+        raise ValueError(
+            f"Expected distractor_xy with shape ({batch_size}, 2) or ({batch_size}, M, 2), got {arr.shape}"
+        )
+    return arr
+
+
+def _disjoint_entity_masks(
+    pts_x: np.ndarray,
+    pts_y: np.ndarray,
+    agent_pt: np.ndarray | None,
+    dist_pts: np.ndarray | None,
+    radius_px: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, bool]:
+    """Partition patches into mutually exclusive (agent, distractor, background) masks.
+
+    If a patch lies within ``radius_px`` of both the agent and a distractor, it is
+    assigned exclusively to the nearest entity so ``in_agent + in_dist + in_bg == 1``.
+    """
+    n = pts_x.shape[0]
+    d_agent = np.full(n, np.inf, dtype=np.float64)
+    has_agent = agent_pt is not None and bool(np.all(np.isfinite(agent_pt)))
+    if has_agent:
+        ax, ay = float(agent_pt[0]), float(agent_pt[1])
+        d_agent = np.hypot(pts_x - ax, pts_y - ay)
+
+    d_dist = np.full(n, np.inf, dtype=np.float64)
+    has_dist = False
+    if dist_pts is not None:
+        for j in range(dist_pts.shape[0]):
+            if np.all(np.isfinite(dist_pts[j])):
+                has_dist = True
+                dx, dy = float(dist_pts[j, 0]), float(dist_pts[j, 1])
+                d_dist = np.minimum(d_dist, np.hypot(pts_x - dx, pts_y - dy))
+
+    in_agent_raw = d_agent <= radius_px
+    in_dist_raw = d_dist <= radius_px
+    overlap = in_agent_raw & in_dist_raw
+
+    in_agent = in_agent_raw & (~overlap | (d_agent <= d_dist))
+    in_dist = in_dist_raw & (~overlap | (d_dist < d_agent))
+    in_bg = ~(in_agent | in_dist)
+    return in_agent, in_dist, in_bg, has_agent, has_dist
 
 
 def compute_foveation_concentration(
@@ -92,67 +179,95 @@ def compute_foveation_concentration(
     radii_px: tuple[float, ...] = (14.0, 21.0, 28.0),
     grid_size: int | None = None,
 ) -> dict:
-    """Compute Foveation Concentration Score across a batch of frames.
+    """Compute global DePatch geometry stats and (when entity coords exist) Foveation Concentration.
+
+    When ``agent_xy`` / ``distractor_xy`` are provided (FourRoom), patches are
+    partitioned into mutually exclusive ``(agent, distractor, background)`` sets
+    via nearest-entity tie-breaking on overlapping disks, and enrichment is
+    normalized against the **exact canonical rigid-grid patch fraction** on the
+    same frames so a rigid Conv2d grid achieves an exact ``1.00x`` baseline even
+    near image borders.
 
     Args:
         boxes_norm: [B, N, 4] array of (cx, cy, hw, hh) in [-1, 1].
         img_size: image height/width in pixels (e.g., 224).
-        agent_xy: [B, 2] pixel coords (x, y) of controllable red agent.
-        distractor_xy: [B, 2] pixel coords (x, y) of blue distractor (NaN rows ignored).
+        agent_xy: [B, 2] pixel coords (x, y) of controllable red agent, or None.
+        distractor_xy: [B, 2] or [B, M, 2] pixel coords (x, y) of distractors (NaN rows ignored), or None.
         radii_px: evaluation radii in pixels around entity centers.
     """
     b, n, _ = boxes_norm.shape
     if grid_size is None:
         grid_size = int(round(math.sqrt(n)))
+    canonical = _canonical_boxes(b, grid_size=grid_size)
     cx_px = _norm_to_px(boxes_norm[..., 0], img_size)  # [B, N]
     cy_px = _norm_to_px(boxes_norm[..., 1], img_size)  # [B, N]
+    can_cx_px = _norm_to_px(canonical[..., 0], img_size)
+    can_cy_px = _norm_to_px(canonical[..., 1], img_size)
+
     hw_0 = 1.0 / grid_size
     sx = boxes_norm[..., 2] / hw_0
     sy = boxes_norm[..., 3] / hw_0
     linear_scale = np.sqrt(np.maximum(sx * sy, 1e-8))
     area_scale = sx * sy
+    shift_patches = np.hypot(
+        (boxes_norm[..., 0] - canonical[..., 0]) * (grid_size * 0.5),
+        (boxes_norm[..., 1] - canonical[..., 1]) * (grid_size * 0.5),
+    )
 
     results = {
         "num_frames": int(b),
         "num_patches": int(n),
+        "global_mean_shift_patches": float(shift_patches.mean()),
         "global_mean_linear_scale": float(linear_scale.mean()),
+        "global_min_linear_scale": float(linear_scale.min()),
+        "global_max_linear_scale": float(linear_scale.max()),
         "global_mean_area_scale": float(area_scale.mean()),
         "by_radius_px": {},
     }
 
+    dist_arr = _normalize_distractor_xy(distractor_xy, b)
+    if agent_xy is None and dist_arr is None:
+        return results
+
     for r in radii_px:
         agent_fracs, dist_fracs, bg_fracs = [], [], []
+        can_agent_fracs, can_dist_fracs = [], []
         agent_scales, dist_scales, bg_scales = [], [], []
 
         for i in range(b):
-            pts_x, pts_y = cx_px[i], cy_px[i]
+            agent_pt = agent_xy[i] if agent_xy is not None else None
+            dist_pts = dist_arr[i] if dist_arr is not None else None
+
+            in_agent, in_dist, in_bg, has_agent, has_dist = _disjoint_entity_masks(
+                cx_px[i], cy_px[i], agent_pt, dist_pts, float(r)
+            )
+            can_in_agent, can_in_dist, _, _, _ = _disjoint_entity_masks(
+                can_cx_px[i], can_cy_px[i], agent_pt, dist_pts, float(r)
+            )
             sc = linear_scale[i]
 
-            in_agent = np.zeros(n, dtype=bool)
-            if agent_xy is not None and np.all(np.isfinite(agent_xy[i])):
-                ax, ay = float(agent_xy[i, 0]), float(agent_xy[i, 1])
-                in_agent = ((pts_x - ax) ** 2 + (pts_y - ay) ** 2) <= (r * r)
+            if has_agent:
                 agent_fracs.append(float(in_agent.mean()))
+                can_agent_fracs.append(float(can_in_agent.mean()))
                 if in_agent.any():
                     agent_scales.append(float(sc[in_agent].mean()))
 
-            in_dist = np.zeros(n, dtype=bool)
-            if distractor_xy is not None and np.all(np.isfinite(distractor_xy[i])):
-                dx, dy = float(distractor_xy[i, 0]), float(distractor_xy[i, 1])
-                in_dist = ((pts_x - dx) ** 2 + (pts_y - dy) ** 2) <= (r * r)
+            if has_dist:
                 dist_fracs.append(float(in_dist.mean()))
+                can_dist_fracs.append(float(can_in_dist.mean()))
                 if in_dist.any():
                     dist_scales.append(float(sc[in_dist].mean()))
 
-            in_bg = ~(in_agent | in_dist)
             bg_fracs.append(float(in_bg.mean()))
             if in_bg.any():
                 bg_scales.append(float(sc[in_bg].mean()))
 
-        uniform_area_frac = (math.pi * r * r) / float(img_size * img_size)
+        analytic_area_frac = (math.pi * r * r) / float(img_size * img_size)
         mean_agent_frac = float(np.mean(agent_fracs)) if agent_fracs else float("nan")
         mean_dist_frac = float(np.mean(dist_fracs)) if dist_fracs else float("nan")
         mean_bg_frac = float(np.mean(bg_fracs)) if bg_fracs else float("nan")
+        can_agent_frac = float(np.mean(can_agent_fracs)) if can_agent_fracs else float("nan")
+        can_dist_frac = float(np.mean(can_dist_fracs)) if can_dist_fracs else float("nan")
 
         ratio = (
             mean_agent_frac / max(mean_dist_frac, 1e-6)
@@ -160,13 +275,15 @@ def compute_foveation_concentration(
             else float("nan")
         )
         enrichment = (
-            mean_agent_frac / uniform_area_frac
-            if np.isfinite(mean_agent_frac)
+            mean_agent_frac / max(can_agent_frac, 1e-6)
+            if np.isfinite(mean_agent_frac) and np.isfinite(can_agent_frac)
             else float("nan")
         )
         results["by_radius_px"][f"r{int(r)}"] = {
             "radius_px": float(r),
-            "uniform_baseline_frac": float(uniform_area_frac),
+            "canonical_agent_baseline_frac": can_agent_frac,
+            "canonical_distractor_baseline_frac": can_dist_frac,
+            "analytic_disk_area_frac": float(analytic_area_frac),
             "agent_patch_frac": mean_agent_frac,
             "distractor_patch_frac": mean_dist_frac,
             "bg_patch_frac": mean_bg_frac,
@@ -181,7 +298,7 @@ def compute_foveation_concentration(
 
 
 def _density_heatmap(boxes_norm_frame: np.ndarray, img_size: int, sigma_px: float = 8.0) -> np.ndarray:
-    """Gaussian KDE heatmap [H, W] of patch centers."""
+    """Isotropic Gaussian KDE heatmap [H, W] of patch centers (Parzen, 1962; Silverman, 1986)."""
     cx = _norm_to_px(boxes_norm_frame[:, 0], img_size)
     cy = _norm_to_px(boxes_norm_frame[:, 1], img_size)
     yy, xx = np.mgrid[0:img_size, 0:img_size].astype(np.float32)
@@ -254,8 +371,8 @@ def render_comparison_grid(
                 )
                 ax_b.add_patch(rect)
             ax_b.scatter(cx_px, cy_px, c=color_vals, cmap="coolwarm", vmin=0.0, vmax=1.0, s=5, alpha=0.85)
-            ax_b.set_xlim(0, img_size)
-            ax_b.set_ylim(img_size, 0)
+            ax_b.set_xlim(-0.5, img_size - 0.5)
+            ax_b.set_ylim(img_size - 0.5, -0.5)
             ax_b.axis("off")
             if row == 0:
                 ax_b.set_title(f"{label}\nPatches (blue=zoom-in)", fontsize=9)
@@ -382,7 +499,12 @@ def _make_synthetic_fourroom_demo(num_frames: int = 4, img_size: int = 224):
     }
 
 
-def _load_hdf5_frames(dataset_name: str, num_frames: int, cache_dir: str | None):
+def _load_hdf5_frames(
+    dataset_name: str,
+    num_frames: int,
+    cache_dir: str | None,
+    env_mode: str = "auto",
+):
     import h5py
     import stable_worldmodel as swm
 
@@ -391,11 +513,19 @@ def _load_hdf5_frames(dataset_name: str, num_frames: int, cache_dir: str | None)
     with h5py.File(h5_path, "r") as f:
         available_keys = set(f.keys())
 
+    resolved_mode = _resolve_env_mode(env_mode, dataset_name, available_keys)
+
     # HDF5Dataset._load_slice_with_levels always requires 'action' alongside 'pixels'.
     keys = ["pixels", "action"]
-    for optional_key in ("xy", "distractor0_xy"):
-        if optional_key in available_keys:
-            keys.append(optional_key)
+    distractor_keys: list[str] = []
+    if resolved_mode == "fourroom":
+        if "xy" in available_keys:
+            keys.append("xy")
+        distractor_keys = sorted(
+            (k for k in available_keys if re.fullmatch(r"distractor\d+_xy", k)),
+            key=lambda k: int(re.findall(r"\d+", k)[0]),
+        )
+        keys.extend(distractor_keys)
 
     ds = swm.data.HDF5Dataset(
         dataset_name,
@@ -423,6 +553,9 @@ def _load_hdf5_frames(dataset_name: str, num_frames: int, cache_dir: str | None)
             pix = np.clip(pix * 255.0 if pix.max() <= 1.0 else pix, 0, 255).astype(np.uint8)
         frames.append(pix)
 
+        if resolved_mode != "fourroom":
+            continue
+
         if "xy_level1" in sample:
             has_gt_xy = True
             xy = sample["xy_level1"][0]
@@ -431,15 +564,22 @@ def _load_hdf5_frames(dataset_name: str, num_frames: int, cache_dir: str | None)
             c = _detect_color_centroid(pix, FOURROOM_AGENT_RGB)
             agent_xy_list.append(c if c is not None else np.array([np.nan, np.nan], dtype=np.float32))
 
-        if "distractor0_xy_level1" in sample:
+        if distractor_keys:
             has_gt_dist = True
-            dxy = sample["distractor0_xy_level1"][0]
-            dist_xy_list.append(np.asarray(dxy, dtype=np.float32))
+            pts = [
+                np.asarray(sample[f"{dk}_level1"][0], dtype=np.float32)
+                for dk in distractor_keys
+            ]
+            dist_xy_list.append(np.stack(pts, axis=0))
         else:
             c = _detect_color_centroid(pix, FOURROOM_DISTRACTOR0_RGB)
-            dist_xy_list.append(c if c is not None else np.array([np.nan, np.nan], dtype=np.float32))
+            pt = c if c is not None else np.array([np.nan, np.nan], dtype=np.float32)
+            dist_xy_list.append(pt[None, :])
 
     frames_arr = np.stack(frames, axis=0)
+    if resolved_mode != "fourroom":
+        return frames_arr, None, None
+
     agent_arr = np.stack(agent_xy_list, axis=0) if (has_gt_xy or np.isfinite(agent_xy_list).any()) else None
     dist_arr = np.stack(dist_xy_list, axis=0) if (has_gt_dist or np.isfinite(dist_xy_list).any()) else None
     return frames_arr, agent_arr, dist_arr
@@ -454,6 +594,13 @@ def parse_args():
         help="Checkpoints in label=/path/to/model_object.ckpt format.",
     )
     parser.add_argument("--dataset", type=str, default="fourroom_tp35_d1_val")
+    parser.add_argument(
+        "--env-mode",
+        type=str,
+        default="auto",
+        choices=("auto", "fourroom", "none"),
+        help="Entity concentration mode ('auto' enables FourRoom scoring only on FourRoom datasets).",
+    )
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--num-frames", type=int, default=32)
     parser.add_argument("--viz-frames", type=int, default=4)
@@ -478,7 +625,7 @@ def main():
             raise ValueError("Provide --ckpts label=path ... or pass --synthetic-demo")
         device = _select_device(args.device)
         frames, agent_xy, dist_xy = _load_hdf5_frames(
-            args.dataset, args.num_frames, args.cache_dir
+            args.dataset, args.num_frames, args.cache_dir, env_mode=args.env_mode
         )
         model_boxes = {}
         for spec in args.ckpts:
@@ -514,19 +661,30 @@ def main():
 
     print(f"Saved comparison figure to: {grid_path}")
     print(f"Saved concentration metrics to: {metrics_path}")
-    print("\n=== Foveation Concentration Summary (r=21px) ===")
-    for label, stats in summary.items():
-        r_key = "r21" if "r21" in stats["by_radius_px"] else next(iter(stats["by_radius_px"]))
-        r_stats = stats["by_radius_px"][r_key]
-        print(
-            f"  {label:18s} | agent_frac={r_stats['agent_patch_frac']:.4f} "
-            f"(scale={r_stats['agent_mean_scale']:.3f}) | "
-            f"dist_frac={r_stats['distractor_patch_frac']:.4f} "
-            f"(scale={r_stats['distractor_mean_scale']:.3f}) | "
-            f"bg_frac={r_stats['bg_patch_frac']:.4f} | "
-            f"ratio={r_stats['agent_to_distractor_ratio']:.2f}x | "
-            f"enrichment={r_stats['agent_foveation_enrichment']:.2f}x"
-        )
+    first_stats = next(iter(summary.values()))
+    if first_stats["by_radius_px"]:
+        print("\n=== Foveation Concentration Summary (r=21px) ===")
+        for label, stats in summary.items():
+            r_key = "r21" if "r21" in stats["by_radius_px"] else next(iter(stats["by_radius_px"]))
+            r_stats = stats["by_radius_px"][r_key]
+            print(
+                f"  {label:18s} | agent_frac={r_stats['agent_patch_frac']:.4f} "
+                f"(scale={r_stats['agent_mean_scale']:.3f}) | "
+                f"dist_frac={r_stats['distractor_patch_frac']:.4f} "
+                f"(scale={r_stats['distractor_mean_scale']:.3f}) | "
+                f"bg_frac={r_stats['bg_patch_frac']:.4f} | "
+                f"ratio={r_stats['agent_to_distractor_ratio']:.2f}x | "
+                f"enrichment={r_stats['agent_foveation_enrichment']:.2f}x"
+            )
+    else:
+        print("\n=== Global DePatch Geometry Summary (non-FourRoom dataset) ===")
+        for label, stats in summary.items():
+            print(
+                f"  {label:18s} | mean_shift={stats['global_mean_shift_patches']:.3f} patches | "
+                f"mean_scale={stats['global_mean_linear_scale']:.3f} "
+                f"[{stats['global_min_linear_scale']:.3f}, {stats['global_max_linear_scale']:.3f}] | "
+                f"area_scale={stats['global_mean_area_scale']:.3f}"
+            )
 
 
 if __name__ == "__main__":
