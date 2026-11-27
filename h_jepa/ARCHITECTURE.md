@@ -356,3 +356,44 @@ For the offline PushT example: `span(1) = 5`, `span(2) = 5 × 15 = 75` real step
 Each level can use a different solver and budget. The hierarchical eval configs
 use separate level-specific settings for horizon, `num_subgoals`, `cost_last_n`,
 `intermediate_cost_weight`, and solver-specific optimization parameters.
+
+---
+
+## 4. FoveaJEPA Extensions (`DePatch` + Level-1 IDM)
+
+FoveaJEPA modifies **only** the Level-1 ViT patch stem, Level-1 IDM wiring, optimizer grouping, and training telemetry. The dynamics predictor, SIGReg, upper-level encoders (`l >= 2`), and planners above are untouched.
+
+### 4.1 Deformable Patch Embedding (`models/depatch.py`)
+
+When `patch_type: depatch` is enabled on the Level-1 ViT config (`models/encoders/hf_vit.py:create_hf_vit`), `ViTModel.embeddings.patch_embeddings` is swapped for `DeformablePatchEmbed`, keeping `[CLS]`, `position_embeddings`, all ViT blocks, and the projector intact.
+
+```
+pixel_values (B, 3, H, W)
+  ├─► _OffsetNet (stride-P stem + 2x 3x3 GroupNorm+GELU context convs + zero-init 1x1 head)
+  │     └─► float32 bounded (dx, dy, log_sx, log_sy) ─► clamped (cx, cy, hw, hh)
+  └─► float32 batched F.grid_sample (grid: [B, G*G, K*K, 2], align_corners=False)
+        └─► projection Linear(3*K*K -> D) [+ optional LayerNorm]
+              + zero-init geom_pos_mlp(eff_dx, eff_dy, log_sx, log_sy)
+                └─► patch tokens (B, G*G, D)
+```
+
+Key invariants:
+- **Step-0 identity:** Both `_OffsetNet.head` and `geom_pos_mlp[-1]` are exact zero-initialized, and the `K×K` sub-grid is cell-centered in `[-1 + 1/K, 1 - 1/K]`, yielding an exact uniform rigid grid at Step 0.
+- **Mixed-precision safety:** Coordinate transforms and `F.grid_sample` disable AMP autocast locally and execute in `float32` (portable across CUDA, CPU, and MPS), then cast back to match projection weights under `bf16-mixed`, pure `bf16`, and `16-mixed`.
+- **Optimizer param group:** `hjepa_utils.build_hjepa_param_groups` isolates `offset_net.parameters()` into `level1_depatch_offset` with `lr = level1.lr * depatch_offset_lr_mult` (default `0.25`).
+- **Clean serialization:** `DeformablePatchEmbed.__getstate__` and `ProjectedEncoder.__getstate__` strip transient batch caches (`last_patch_boxes`, `last_metrics`, `_last_reg_loss`, `last_pre_proj`) so `ModelObjectCallBack`'s `torch.save` never pickles stale batch tensors or autograd graphs.
+
+### 4.2 Level-1 Inverse Dynamics Modeling (`loss.py`, `hjepa_utils.py`)
+
+`resolve_level_idm_cfg` supports both FoveaJEPA top-level flags (`idm_levels`, `lambda_idm_l1`, `idm_input_mode`, `idm_hidden_dim`) and upstream DROID per-level fields (`levelN.idm_coeff`, `levelN.idm.hidden_dim`):
+- **Action target:** At Level 1, `idm_loss_fn` predicts the raw, synchronously cropped stacked action `output["action_level1"]` (`dim = frameskip * action_dim`: `10` on FourRoom/Push-T, `25` on Cube, `40` on AntMaze, `7` on DROID) rather than the trainable `Embedder` latent `action_1`. Only the target action is detached (`target.detach()`), so `L_idm` backpropagates directly through `z_t, z_{t+1}` → ViT → `DePatch.offset_net`.
+- **Proprio-safe feature tap:** On `use_proprio=true` environments (Visual AntMaze), Level-1 IDM taps `output["pixel_embed_1"]` instead of fused `embed_1` so IDM cannot shortcut through proprioception.
+- **Training-only:** `idm_loss_fn` is never called during `JEPA.rollout`, `JEPA.get_cost`, or `HierarchicalSolver.solve`.
+
+### 4.3 Training Telemetry & Foveation Inspection
+
+Every step logs:
+- Standard losses: `pred_loss_level1`, `sigreg_loss_level1`, `idm_loss_level1`, optional `depatch_reg_loss_level1`.
+- DePatch geometry & gradients: `depatch/mean_shift` (in canonical patch units), `depatch/mean_scale`, `depatch/min_scale`, `depatch/max_scale`, and `train/depatch/offset_grad_norm` (via `DePatchGradNormCallback`).
+- Representation rank: Roy & Vetterli effective rank `erank/pre_proj_level1` (`[CLS]` `H`) and `erank/post_proj_level1` (`Z`).
+- Post-hoc inspection: `scripts/viz_depatch.py` extracts `last_patch_boxes` from saved checkpoints to plot patch-box overlays, spatial density heatmaps, and FourRoom Foveation Concentration Scores.
