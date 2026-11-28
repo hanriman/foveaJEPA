@@ -324,7 +324,8 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     if pre_proj_l1 is not None:
         telemetry[f"{stage}/erank/pre_proj_level1"] = compute_effective_rank(pre_proj_l1)
 
-    self.log_dict(telemetry, on_step=True, sync_dist=True)
+    batch_size = int(output["embed_1"].size(0))
+    self.log_dict(telemetry, on_step=True, sync_dist=True, batch_size=batch_size)
 
     return output
 

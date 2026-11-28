@@ -567,6 +567,35 @@ def test_model_object_callback_epoch_interval_zero(tmp_path):
     assert (tmp_path / "test_model_object.ckpt").exists()
 
 
+def test_depatch_grid_sample_checkpointing_exact_parity():
+    """Checkpointed grid_sample must match non-checkpointed forward and gradients."""
+    torch.manual_seed(7)
+    dep_ckpt = DeformablePatchEmbed(
+        image_size=64, patch_size=4, in_chans=3, embed_dim=192, sample_k=4, checkpoint_grid_sample=True
+    )
+    dep_ref = DeformablePatchEmbed(
+        image_size=64, patch_size=4, in_chans=3, embed_dim=192, sample_k=4, checkpoint_grid_sample=False
+    )
+    with torch.no_grad():
+        dep_ckpt.offset_net.head.weight.normal_(std=0.1)
+        dep_ckpt.offset_net.head.bias.normal_(std=0.1)
+    dep_ref.load_state_dict(dep_ckpt.state_dict())
+
+    x1 = torch.randn(2, 3, 64, 64, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+
+    y1 = dep_ckpt(x1)
+    y2 = dep_ref(x2)
+    assert torch.allclose(y1, y2, atol=1e-6)
+
+    y1.pow(2).mean().backward()
+    y2.pow(2).mean().backward()
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-6)
+    for (n1, p1), (n2, p2) in zip(dep_ckpt.named_parameters(), dep_ref.named_parameters()):
+        assert n1 == n2
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-6), f"Grad mismatch on {n1}"
+
+
 # ---------------------------------------------------------------------------
 # Audit Regression Tests (F1 - F11)
 # ---------------------------------------------------------------------------

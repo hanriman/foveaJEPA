@@ -25,6 +25,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 
 def _to_2tuple(value: int | tuple[int, int]) -> tuple[int, int]:
@@ -47,6 +48,12 @@ def _is_autocast_active(device: torch.device) -> bool:
     if device.type in ("cuda", "cpu"):
         return bool(torch.is_autocast_enabled(device.type))
     return False
+
+
+def _autocast_dtype(device: torch.device, fallback: torch.dtype) -> torch.dtype:
+    if device.type in ("cuda", "cpu") and torch.is_autocast_enabled(device.type):
+        return torch.get_autocast_dtype(device.type)
+    return fallback
 
 
 class _OffsetNet(nn.Module):
@@ -140,6 +147,7 @@ class DeformablePatchEmbed(nn.Module):
         reg_weight: float = 0.0,
         initializer_range: float = 0.02,
         anti_alias: bool = True,
+        checkpoint_grid_sample: bool = True,
     ) -> None:
         super().__init__()
         img_h, img_w = _to_2tuple(image_size)
@@ -170,6 +178,7 @@ class DeformablePatchEmbed(nn.Module):
         self.max_shift_patches = float(max_shift_patches)
         self.max_scale = float(max_scale)
         self.reg_weight = float(reg_weight)
+        self.checkpoint_grid_sample = bool(checkpoint_grid_sample)
         self.initializer_range = float(initializer_range)
         self.anti_alias = bool(anti_alias)
 
@@ -239,58 +248,21 @@ class DeformablePatchEmbed(nn.Module):
         self._last_reg_loss = None
         return loss
 
-    def forward(
+    def _sample_patches(
         self,
         pixel_values: torch.Tensor,
-        interpolate_pos_encoding: bool = False,
+        cx: torch.Tensor,
+        cy: torch.Tensor,
+        sx: torch.Tensor,
+        sy: torch.Tensor,
+        out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        del interpolate_pos_encoding  # Fixed token count G*G
+        """Build KxK sub-grid, run float32 grid_sample (+ optional mipmap blend), and cast."""
         b, c, h, w = pixel_values.shape
-        if c != self.num_channels:
-            raise ValueError(
-                f"Expected {self.num_channels} input channels, got {c}"
-            )
-        if (h, w) != self.image_size:
-            raise ValueError(
-                f"Input image size {(h, w)} does not match DeformablePatchEmbed "
-                f"image_size {self.image_size}"
-            )
-
-        device = pixel_values.device
-        autocast_active = _is_autocast_active(device)
-
-        x_off = pixel_values
-        if not autocast_active:
-            stem_dtype = self.offset_net.stem[0].weight.dtype
-            if x_off.dtype != stem_dtype:
-                x_off = x_off.to(dtype=stem_dtype)
-        raw_offsets = self.offset_net(x_off)
-
-        gh, gw = self.grid_size
         patch_h, patch_w = self.patch_size
-        max_shift_x = self.max_shift_patches * (2.0 / gw)
-        max_shift_y = self.max_shift_patches * (2.0 / gh)
-        log_max_scale = math.log(self.max_scale)
-
-        # CRITICAL (bf16/fp16 safety): build sampling coordinates and run grid_sample in float32.
-        with _disable_autocast(device):
-            raw = raw_offsets.float().flatten(2)  # [B, 4, N]
-            dx = max_shift_x * torch.tanh(raw[:, 0, :])
-            dy = max_shift_y * torch.tanh(raw[:, 1, :])
-            log_sx = log_max_scale * torch.tanh(raw[:, 2, :])
-            log_sy = log_max_scale * torch.tanh(raw[:, 3, :])
-            sx = torch.exp(log_sx)
-            sy = torch.exp(log_sy)
-
-            base_cx = self.base_cx.float()
-            base_cy = self.base_cy.float()
-            cx = (base_cx + dx).clamp(-1.0, 1.0)
-            cy = (base_cy + dy).clamp(-1.0, 1.0)
-            eff_dx = cx - base_cx
-            eff_dy = cy - base_cy
+        with _disable_autocast(pixel_values.device):
             hw = self.hw_0 * sx
             hh = self.hh_0 * sy
-
             sub_u = self.sub_u.float()
             sub_v = self.sub_v.float()
             grid_x = cx.unsqueeze(-1) + hw.unsqueeze(-1) * sub_u  # [B, N, K*K]
@@ -327,9 +299,65 @@ class DeformablePatchEmbed(nn.Module):
                     alpha = alpha.unsqueeze(1).unsqueeze(-1)  # [B, 1, N, 1]
                     sampled = (1.0 - alpha) * sampled + alpha * sampled_mip1
 
-            sampled = sampled.permute(0, 2, 1, 3).reshape(
+            # Cast before contiguous permute+reshape to halve activation VRAM under 16-bit AMP.
+            if sampled.dtype != out_dtype:
+                sampled = sampled.to(dtype=out_dtype)
+            return sampled.permute(0, 2, 1, 3).reshape(
                 b, self.num_patches, c * self.sample_k * self.sample_k
             )
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        interpolate_pos_encoding: bool = False,
+    ) -> torch.Tensor:
+        del interpolate_pos_encoding  # Fixed token count G*G
+        b, c, h, w = pixel_values.shape
+        if c != self.num_channels:
+            raise ValueError(
+                f"Expected {self.num_channels} input channels, got {c}"
+            )
+        if (h, w) != self.image_size:
+            raise ValueError(
+                f"Input image size {(h, w)} does not match DeformablePatchEmbed "
+                f"image_size {self.image_size}"
+            )
+
+        device = pixel_values.device
+        autocast_active = _is_autocast_active(device)
+        out_dtype = _autocast_dtype(device, self.projection.weight.dtype)
+
+        x_off = pixel_values
+        if not autocast_active:
+            stem_dtype = self.offset_net.stem[0].weight.dtype
+            if x_off.dtype != stem_dtype:
+                x_off = x_off.to(dtype=stem_dtype)
+        raw_offsets = self.offset_net(x_off)
+
+        gh, gw = self.grid_size
+        max_shift_x = self.max_shift_patches * (2.0 / gw)
+        max_shift_y = self.max_shift_patches * (2.0 / gh)
+        log_max_scale = math.log(self.max_scale)
+
+        # CRITICAL (bf16/fp16 safety): build box coordinates in float32.
+        with _disable_autocast(device):
+            raw = raw_offsets.float().flatten(2)  # [B, 4, N]
+            dx = max_shift_x * torch.tanh(raw[:, 0, :])
+            dy = max_shift_y * torch.tanh(raw[:, 1, :])
+            log_sx = log_max_scale * torch.tanh(raw[:, 2, :])
+            log_sy = log_max_scale * torch.tanh(raw[:, 3, :])
+            sx = torch.exp(log_sx)
+            sy = torch.exp(log_sy)
+
+            base_cx = self.base_cx.float()
+            base_cy = self.base_cy.float()
+            cx = (base_cx + dx).clamp(-1.0, 1.0)
+            cy = (base_cy + dy).clamp(-1.0, 1.0)
+            eff_dx = cx - base_cx
+            eff_dy = cy - base_cy
+            hw = self.hw_0 * sx
+            hh = self.hh_0 * sy
+
             geom_feat = torch.stack([eff_dx, eff_dy, log_sx, log_sy], dim=-1)  # [B, N, 4]
 
             with torch.no_grad():
@@ -358,6 +386,26 @@ class DeformablePatchEmbed(nn.Module):
                 ).mean()
             else:
                 self._last_reg_loss = None
+
+        use_ckpt = (
+            self.checkpoint_grid_sample
+            and self.training
+            and torch.is_grad_enabled()
+            and (cx.requires_grad or sx.requires_grad or pixel_values.requires_grad)
+        )
+        if use_ckpt:
+            sampled = grad_checkpoint(
+                self._sample_patches,
+                pixel_values,
+                cx,
+                cy,
+                sx,
+                sy,
+                out_dtype,
+                use_reentrant=False,
+            )
+        else:
+            sampled = self._sample_patches(pixel_values, cx, cy, sx, sy, out_dtype)
 
         if not autocast_active:
             proj_dtype = self.projection.weight.dtype
