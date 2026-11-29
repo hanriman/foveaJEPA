@@ -282,22 +282,37 @@ class DeformablePatchEmbed(nn.Module):
             # A 2x2 bilinear kernel aliases whenever sampling stride exceeds 2 pixels
             # (e.g., zoom-out s > 1 on P=14, K=7 gives up to 4 px stride). Under
             # align_corners=False, [-1, 1] maps identically across 2x avg-pooled mipmaps.
-            if self.anti_alias and h >= 2 and w >= 2 and h % 2 == 0 and w % 2 == 0:
+            # Static upper-bound check + branchless torch.where avoids GPU->CPU stream
+            # synchronization on every forward/checkpointed backward pass.
+            max_possible_stride = (
+                max(patch_w, patch_h) / float(self.sample_k)
+            ) * self.max_scale
+            if (
+                self.anti_alias
+                and max_possible_stride > 2.0
+                and h >= 2
+                and w >= 2
+                and h % 2 == 0
+                and w % 2 == 0
+            ):
                 stride_x = (patch_w / float(self.sample_k)) * sx
                 stride_y = (patch_h / float(self.sample_k)) * sy
                 eff_stride = torch.maximum(stride_x, stride_y)  # [B, N]
-                if bool((eff_stride > 2.0).any()):
-                    x_mip1 = F.avg_pool2d(x_fp32, kernel_size=2, stride=2)
-                    sampled_mip1 = F.grid_sample(
-                        x_mip1,
-                        grid,
-                        mode="bilinear",
-                        padding_mode="border",
-                        align_corners=False,
-                    )
-                    alpha = torch.log2(eff_stride.clamp_min(2.0) * 0.5).clamp(0.0, 1.0)
-                    alpha = alpha.unsqueeze(1).unsqueeze(-1)  # [B, 1, N, 1]
-                    sampled = (1.0 - alpha) * sampled + alpha * sampled_mip1
+                x_mip1 = F.avg_pool2d(x_fp32, kernel_size=2, stride=2)
+                sampled_mip1 = F.grid_sample(
+                    x_mip1,
+                    grid,
+                    mode="bilinear",
+                    padding_mode="border",
+                    align_corners=False,
+                )
+                alpha = torch.where(
+                    eff_stride > 2.0,
+                    torch.log2(eff_stride.clamp_min(2.0) * 0.5).clamp(0.0, 1.0),
+                    eff_stride.new_zeros(()),
+                )
+                alpha = alpha.unsqueeze(1).unsqueeze(-1)  # [B, 1, N, 1]
+                sampled = (1.0 - alpha) * sampled + alpha * sampled_mip1
 
             # Cast before contiguous permute+reshape to halve activation VRAM under 16-bit AMP.
             if sampled.dtype != out_dtype:

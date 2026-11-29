@@ -20,25 +20,25 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
 
 ## How Each Notebook Works
 1. **Clones code from GitHub:** Pulls `https://github.com/hanriman/foveaJEPA.git` (`BRANCH = "main"`) into `/kaggle/working/foveaJEPA`.
-2. **Disk-safe storage:** Downloads HDF5 datasets into `/tmp/hjepa_data` (`HJEPA_HOME`) and symlinks `/tmp/hjepa_data/ckpts -> /kaggle/working/ckpts` so checkpoints, logs, and eval outputs persist without hitting `/kaggle/working`'s 20 GB limit (`SAVE_EVERY_N_EPOCHS = 0`, `RESUME_EVERY_N_STEPS = 0`).
-3. **Auto GPU precision:** Uses `bf16-mixed` on Ampere+ GPUs (`SM >= 8.0`) and falls back automatically to `16-mixed` on Kaggle T4/P100.
-4. **Pipe-safe training & evaluation:** Streams `main_hjepa.py` output to `train.log` (polling `spt/runs/**/summary.json` every 30s with `+trainer.enable_progress_bar=false`) and `eval.py` output to `<EVAL_OUT_DIR>/eval.log` (polling `chunks/tasks_*.json` every 10s) so verbose logs cannot block Kaggle's 64 KB Jupyter `stdout` pipe.
+2. **Disk-safe storage:** Downloads HDF5 datasets into `/tmp/hjepa_data` (`HJEPA_HOME`) and symlinks `/tmp/hjepa_data/ckpts -> /kaggle/working/ckpts` so checkpoints, logs, and eval outputs persist without hitting `/kaggle/working`'s 20 GB limit (`SAVE_EVERY_N_EPOCHS = 2` keeps periodic ~60 MB checkpoints excluded from the zip; `RESUME_EVERY_N_STEPS = 0`).
+3. **2× T4 DDP & Auto GPU Precision:** Uses `bf16-mixed` on Ampere+ GPUs (`SM >= 8.0`) and `16-mixed` on Kaggle T4/P100. Defaults to `NUM_DEVICES = 2` (auto-clamped to available GPUs) and `GLOBAL_BATCH_SIZE = 128` (`64/GPU` on `T4 x2` via `torch.distributed.run`, `+trainer.strategy=ddp_find_unused_parameters_true`, and `NCCL_P2P_DISABLE=1` / `NCCL_IB_DISABLE=1`), keeping exact paper `SIGReg` batch-size scaling while nearly doubling throughput.
+4. **Pipe-safe training & 2-GPU sharded evaluation:** Streams `main_hjepa.py` output to `train.log` (polling `spt/runs/**/summary.json` every 30s with `+trainer.enable_progress_bar=false`) and shards `eval.py` across up to `NUM_DEVICES` GPUs (`+eval.num_shards` / `+eval.shard_idx` streaming to `eval_shard*.log`, polling `chunks/tasks_*.json` every 10s, then aggregating canonical `metrics.yaml` + `planning_compute.json`) so verbose logs cannot block Kaggle's 64 KB Jupyter `stdout` pipe and evaluation runs ~2× faster on `T4 x2`.
 5. **1-line arm switching (Cell 1):**
    - `ARM = "conv"` — native Conv2d baseline (no IDM)
    - `ARM = "depatch"` — DePatch without IDM
-   - `ARM = "conv_idm"` — matched Conv2d + IDM control
-   - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM)
+   - `ARM = "conv_idm"` — matched Conv2d + IDM control (`LAMBDA_IDM_L1 = 1.0` default)
+   - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM, `LAMBDA_IDM_L1 = 1.0` default)
 6. **End-to-end outputs:** Runs `pytest` sanity gate → training → closed-loop planning eval (`eval.py`) → `spt/runs/**/metrics.csv` telemetry curves + `viz_depatch.py` foveation overlays → exports `/kaggle/working/<stem>_results.zip`.
 
-## Scaling from Quick Test Run to Full Benchmark
-In Cell 1, adjust:
-- `LIMIT_TRAIN_BATCHES = None` (default `500` for fast Kaggle test runs)
-- `LIMIT_VAL_BATCHES = None` (default `50`)
-- `MAX_EPOCHS = 10` (Push-T / FourRoom `L=1` / Cube `L=1`), `8` (Cube `L=2`), `7` (AntMaze `L=1` / FourRoom `L=2`), or `5` (AntMaze `L=2`)
-- `NUM_EVAL = 50` (default `10`)
+## Paper-Exact Full-Run Defaults vs. Quick Smoke Tests
+All 8 notebooks default to **paper-exact training & eval settings** (`GLOBAL_BATCH_SIZE = 128`, `LIMIT_TRAIN_BATCHES = None`, `LIMIT_VAL_BATCHES = 50`, `NUM_EVAL = 50`, `EVAL_NUM_SAMPLES = None`, and paper `MAX_EPOCHS`: Push-T `10/9`, FourRoom `10/7`, AntMaze `7/5`, Cube `10/8`).
+For a fast 5–10 minute smoke test in Cell 1, simply set:
+- `MAX_EPOCHS = 1` (or `3`)
+- `LIMIT_TRAIN_BATCHES = 500`
+- `NUM_EVAL = 10`
 
 > **Important methodological & disk notes:**
-> - **SIGReg batch-size scaling:** The 224×224 Kaggle notebooks (`pusht`, `fourroom`, `cube`) default to `BATCH_SIZE = 64` (to fit comfortably on 16 GB T4/P100 GPUs) vs. the paper's `BATCH_SIZE = 128`. Because `SIGReg` multiplies the Epps-Pulley statistic by global batch size `n`, `BATCH_SIZE = 64` halves the effective `SIGReg` gradient strength relative to `BATCH_SIZE = 128`. Always keep `BATCH_SIZE` identical across compared arms (`conv`, `depatch`, `conv_idm`, `depatch_idm`), and use `BATCH_SIZE = 128` for paper-scale reproductions.
+> - **SIGReg batch-size scaling:** `SIGReg` multiplies the Epps-Pulley statistic by global batch size `n = per_gpu_bs * world_size` (synchronized via `all_reduce` across DDP ranks). With `GLOBAL_BATCH_SIZE = 128` across `NUM_DEVICES = 2` (`64/GPU` on `T4 x2`), every arm matches the paper's exact `n = 128` scaling. Always keep `GLOBAL_BATCH_SIZE` identical across compared arms (`conv`, `depatch`, `conv_idm`, `depatch_idm`).
 > - **OGBench Cube disk budget:** Original `quentinll/lewm-cube` ships `cube_single_expert.tar.zst` (46.2 GB). `scripts/download_datasets.sh cube` streams it directly into `tar -I unzstd` (avoiding storing the archive), runs `scripts/data/split_cube.py`, and deletes the raw `cube_single_expert.h5`, but the split still peaks at **~100 GB** disk space. If Kaggle's `/tmp` has <105 GB free, attach pre-split `cube_single_expert_{train,val}.h5` via `KAGGLE_INPUT_DATA_DIR` or point `HF_DATASET_REPO` to a pre-split/subset HF repo.
-> - **Planner sample counts:** For fast T4 test runs, some notebooks lower `EVAL_NUM_SAMPLES` relative to the paper eval YAMLs (`pusht_flat`: 200 vs 800, `fourroom_l2` L2: 200 vs 800, `cube_flat`: 200 vs 800, `cube_l2` L1: 200 vs 400). Set them to `None` for exact paper defaults.
+> - **Planner sample counts:** `EVAL_NUM_SAMPLES` (`EVAL_NUM_SAMPLES_L1` / `EVAL_NUM_SAMPLES_L2` on L2) defaults to `None`, which uses each eval YAML's exact paper sample count (`pusht_flat`: 800, `fourroom_flat`: 200, `cube_flat`: 800, etc.). Lower them temporarily if you only want a quick smoke eval.
 > - **Visualizer entity mode:** FourRoom notebooks run `viz_depatch.py --env-mode fourroom` to compute **Foveation Concentration Scores** (red controllable agent vs. blue distractors vs. background). Push-T, AntMaze, and Cube notebooks use `--env-mode none` (global DePatch shift/scale stats + visual overlays).

@@ -310,6 +310,28 @@ def pop_solve_records(solver) -> list:
     return records
 
 
+def _select_chunk_shard(
+    chunk_paths: dict,
+    num_shards: int | None,
+    shard_idx: int | None,
+) -> dict:
+    """Select a disjoint round-robin partition of chunk_paths for multi-GPU eval."""
+    if num_shards is None and shard_idx is None:
+        return chunk_paths
+    if num_shards is None or shard_idx is None:
+        raise ValueError(
+            f"eval.num_shards ({num_shards}) and eval.shard_idx ({shard_idx}) must both be set."
+        )
+    num_shards = int(num_shards)
+    shard_idx = int(shard_idx)
+    if num_shards < 1 or not (0 <= shard_idx < num_shards):
+        raise ValueError(
+            f"Invalid shard configuration: shard_idx={shard_idx}, num_shards={num_shards}"
+        )
+    items = list(chunk_paths.items())
+    return dict(items[shard_idx::num_shards])
+
+
 def _run_chunked_eval(
     cfg: DictConfig,
     chunk_size: int,
@@ -344,9 +366,12 @@ def _run_chunked_eval(
     chunk_paths = {
         s: chunk_dir / f"tasks_{s:03d}-{min(s + chunk_size, n):03d}.json" for s in range(0, n, chunk_size)
     }
+    num_shards = cfg.eval.get("num_shards", None)
+    shard_idx = cfg.eval.get("shard_idx", None)
+    active_chunk_paths = _select_chunk_shard(chunk_paths, num_shards, shard_idx)
 
     policy, gens = None, []
-    for start, path in chunk_paths.items():
+    for start, path in active_chunk_paths.items():
         if path.exists():
             continue
         end = min(start + chunk_size, n)
@@ -391,6 +416,13 @@ def _run_chunked_eval(
         os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
         print(f"tasks {start}-{end}: success_rate {metrics['success_rate']:.1f}")
 
+    if num_shards is not None:
+        print(
+            f"Shard {int(shard_idx)}/{int(num_shards)} finished "
+            f"({len(active_chunk_paths)} assigned chunks)."
+        )
+        return {"shard_idx": int(shard_idx), "num_shards": int(num_shards)}
+
     chunks = [json.loads(p.read_text()) for p in chunk_paths.values()]
     successes = np.concatenate([np.asarray(c["episode_successes"], dtype=bool) for c in chunks])
     steps = np.concatenate([np.asarray(c["steps_to_success"], dtype=np.float64) for c in chunks])
@@ -426,7 +458,8 @@ def run_planning_eval(
     cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
     resolved_results_dir = resolve_results_dir(cfg, results_dir)
     resolved_results_dir.mkdir(parents=True, exist_ok=True)
-    save_eval_config(resolved_results_dir, cfg)
+    if cfg.eval.get("shard_idx", None) is None:
+        save_eval_config(resolved_results_dir, cfg)
 
     cfg.world.max_episode_steps = 2 * cfg.eval.eval_budget
     world_cfg = OmegaConf.create(OmegaConf.to_container(cfg.world, resolve=True))

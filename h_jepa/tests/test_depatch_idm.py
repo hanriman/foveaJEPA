@@ -837,3 +837,144 @@ def test_viz_depatch_non_fourroom_guard_and_canonical_enrichment():
         total = r["agent_patch_frac"] + r["distractor_patch_frac"] + r["bg_patch_frac"]
         assert total == pytest.approx(1.0, abs=1e-6)
         assert r["agent_foveation_enrichment"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_should_compute_erank_gating():
+    """Verify SVD erank computation is throttled during fit and always on for val/unit-tests."""
+    from types import SimpleNamespace
+    from hjepa_utils import _should_compute_erank
+
+    no_trainer = SimpleNamespace()
+    assert _should_compute_erank(no_trainer, "fit") is True
+    assert _should_compute_erank(no_trainer, "val") is True
+
+    def _mod(step: int, log_every: int = 50, is_last: bool = False):
+        return SimpleNamespace(
+            _trainer=SimpleNamespace(
+                global_step=step,
+                log_every_n_steps=log_every,
+                is_last_batch=is_last,
+            )
+        )
+
+    assert _should_compute_erank(_mod(0), "fit") is True
+    assert _should_compute_erank(_mod(1), "fit") is False
+    assert _should_compute_erank(_mod(48), "fit") is False
+    assert _should_compute_erank(_mod(49), "fit") is True
+    assert _should_compute_erank(_mod(99), "fit") is True
+    assert _should_compute_erank(_mod(17, is_last=True), "fit") is True
+    assert _should_compute_erank(_mod(17, is_last=False), "val") is True
+
+
+def test_depatch_branchless_anti_alias_parity_and_step0():
+    """Branchless mipmap anti-aliasing preserves Step-0 identity and exact zoom-out blending."""
+    torch.manual_seed(7)
+    depatch = DeformablePatchEmbed(
+        image_size=224,
+        patch_size=14,
+        in_chans=3,
+        embed_dim=192,
+        sample_k=7,
+        anti_alias=True,
+        checkpoint_grid_sample=False,
+    )
+    depatch_no_aa = DeformablePatchEmbed(
+        image_size=224,
+        patch_size=14,
+        in_chans=3,
+        embed_dim=192,
+        sample_k=7,
+        anti_alias=False,
+        checkpoint_grid_sample=False,
+    )
+    depatch_no_aa.load_state_dict(depatch.state_dict())
+
+    x = torch.randn(2, 3, 224, 224)
+    # At Step 0 (sx=sy=1, eff_stride=2.0), alpha must be exact 0.0 -> matches no_aa identically
+    out_aa = depatch(x)
+    out_no_aa = depatch_no_aa(x)
+    assert torch.allclose(out_aa, out_no_aa, atol=1e-6)
+
+    # With zoom-out (sx, sy > 1 -> eff_stride > 2.0), anti_alias must differ and stay finite
+    with torch.no_grad():
+        depatch.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 1.0, 1.0]))
+        depatch_no_aa.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 1.0, 1.0]))
+    out_zoom_aa = depatch(x)
+    out_zoom_no_aa = depatch_no_aa(x)
+    assert torch.isfinite(out_zoom_aa).all()
+    assert not torch.allclose(out_zoom_aa, out_zoom_no_aa, atol=1e-4)
+
+
+def test_hdf5_dataset_strided_read_and_fork_safety(tmp_path):
+    """HDF5Dataset reads strided frames bit-identically and closes/reopens handles safely across forks."""
+    import pickle
+    import h5py
+    import numpy as np
+    import stable_worldmodel as swm
+
+    n_frames = 30
+    pixels = np.arange(n_frames * 8 * 8 * 3, dtype=np.uint8).reshape(n_frames, 8, 8, 3)
+    action = np.arange(n_frames * 2, dtype=np.float32).reshape(n_frames, 2)
+    state = np.arange(n_frames * 4, dtype=np.float32).reshape(n_frames, 4)
+
+    h5_path = tmp_path / "toy_ds.h5"
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("pixels", data=pixels)
+        f.create_dataset("action", data=action)
+        f.create_dataset("state", data=state)
+        f.create_dataset("ep_len", data=np.array([n_frames], dtype=np.int64))
+        f.create_dataset("ep_offset", data=np.array([0], dtype=np.int64))
+
+    ds = swm.data.HDF5Dataset(
+        name="toy_ds",
+        keys_to_load=["pixels", "action", "state", "xy"],
+        keys_to_cache=["action", "state"],
+        keys_to_merge={"xy": {"key": "state", "start": 0, "end": 2}},
+        cache_dir=tmp_path,
+        level1={"frameskip": 5, "num_steps": 4},
+    )
+    # Must close h5_file after merge_col so forked/spawned workers open clean handles
+    assert ds.h5_file is None
+
+    sample = ds[2]  # ep=0, start=2, span=20 -> g_start=2, g_end=22, frameskip=5
+    expected_pix = torch.from_numpy(pixels[2:22][::5]).permute(0, 3, 1, 2)
+    expected_act = torch.from_numpy(action[2:22].reshape(4, 10))
+    expected_xy = torch.from_numpy(state[2:22, 0:2][::5])
+    assert torch.equal(sample["pixels_level1"], expected_pix)
+    assert torch.equal(sample["action_level1"], expected_act)
+    assert torch.equal(sample["xy_level1"], expected_xy)
+
+    # Simulate inherited parent handle after fork() by mutating _h5_pid
+    old_handle = ds.h5_file
+    assert old_handle is not None
+    ds._h5_pid = -1
+    sample_forked = ds[2]
+    assert ds.h5_file is not None and ds.h5_file is not old_handle
+    assert torch.equal(sample_forked["pixels_level1"], expected_pix)
+    old_handle.close()
+
+    # Pickle round-trip (spawn multiprocessing) strips h5_file and reopens cleanly
+    ds_unpickled = pickle.loads(pickle.dumps(ds))
+    assert ds_unpickled.h5_file is None
+    assert torch.equal(ds_unpickled[2]["pixels_level1"], expected_pix)
+    ds.h5_file.close()
+    ds_unpickled.h5_file.close()
+
+
+def test_eval_chunk_sharding_partition():
+    """Multi-GPU chunk sharding splits tasks into disjoint round-robin halves covering 0..N-1."""
+    from planning_eval import _select_chunk_shard
+
+    chunks = {i: f"tasks_{i:03d}-{i+1:03d}.json" for i in range(50)}
+    assert _select_chunk_shard(chunks, None, None) == chunks
+
+    s0 = _select_chunk_shard(chunks, num_shards=2, shard_idx=0)
+    s1 = _select_chunk_shard(chunks, num_shards=2, shard_idx=1)
+    assert len(s0) == 25 and len(s1) == 25
+    assert set(s0.keys()).isdisjoint(set(s1.keys()))
+    assert set(s0.keys()) | set(s1.keys()) == set(chunks.keys())
+
+    with pytest.raises(ValueError):
+        _select_chunk_shard(chunks, num_shards=2, shard_idx=None)
+    with pytest.raises(ValueError):
+        _select_chunk_shard(chunks, num_shards=2, shard_idx=2)

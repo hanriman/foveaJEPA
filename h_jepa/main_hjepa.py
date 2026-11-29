@@ -308,10 +308,17 @@ def run(cfg):
         logger = CSVLogger(save_dir=str(run_dir), name="lightning_logs")
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    with open(run_dir / "config.yaml", "w") as f:
-        OmegaConf.save(cfg, f)
-    normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
-    logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+    is_rank_zero = (
+        int(os.environ.get("RANK", "0")) == 0
+        and int(os.environ.get("LOCAL_RANK", "0")) == 0
+    )
+    if is_rank_zero:
+        cfg_tmp = run_dir / f".config.{os.getpid()}.tmp"
+        with open(cfg_tmp, "w") as f:
+            OmegaConf.save(cfg, f)
+        os.replace(cfg_tmp, run_dir / "config.yaml")
+        normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
+        logging.info(f"Saved training normalizer artifact to {normalizer_path}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
     object_dump_callback = ModelObjectCallBack(

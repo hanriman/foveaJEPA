@@ -74,6 +74,30 @@ def compute_effective_rank(
     return torch.exp(entropy)
 
 
+def _should_compute_erank(module, stage: str) -> bool:
+    """Compute expensive GPU SVD effective rank only on validation or fit log steps.
+
+    Always returns True during validation and when no Lightning Trainer is attached
+    (e.g., standalone unit tests). During training, runs only on step 0, every
+    ``log_every_n_steps``-th step (matching Lightning's logger cadence), or the last
+    batch, eliminating ~98% of synchronous cuSOLVER SVD calls while keeping all
+    logged telemetry identical. Every DDP rank observes the same ``global_step``
+    and ``is_last_batch``, so ``sync_dist=True`` remains synchronized.
+    """
+    if stage != "fit":
+        return True
+    trainer = getattr(module, "_trainer", None)
+    if trainer is None:
+        return True
+    log_every = max(1, int(getattr(trainer, "log_every_n_steps", 50)))
+    step = int(getattr(trainer, "global_step", 0))
+    return (
+        step == 0
+        or ((step + 1) % log_every == 0)
+        or bool(getattr(trainer, "is_last_batch", False))
+    )
+
+
 def resolve_level_idm_cfg(cfg, level: int) -> tuple[float, int, str]:
     """Resolve (idm_coeff, idm_hidden_dim, idm_input_mode) for a hierarchy level.
 
@@ -311,18 +335,19 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         telemetry[f"{stage}/depatch/mean_scale"] = m["mean_scale"]
         telemetry[f"{stage}/depatch/min_scale"] = m["min_scale"]
         telemetry[f"{stage}/depatch/max_scale"] = m["max_scale"]
-    telemetry[f"{stage}/erank/post_proj_level1"] = compute_effective_rank(output["embed_1"])
-    if cfg.level1.wm.get("use_proprio", False) and "pixel_embed_1" in output:
-        telemetry[f"{stage}/erank/post_proj_pixel_level1"] = compute_effective_rank(
-            output["pixel_embed_1"]
+    if _should_compute_erank(self, stage):
+        telemetry[f"{stage}/erank/post_proj_level1"] = compute_effective_rank(output["embed_1"])
+        if cfg.level1.wm.get("use_proprio", False) and "pixel_embed_1" in output:
+            telemetry[f"{stage}/erank/post_proj_pixel_level1"] = compute_effective_rank(
+                output["pixel_embed_1"]
+            )
+        pre_proj_l1 = (
+            output["pre_proj_1"]
+            if "pre_proj_1" in output
+            else _get_pre_proj_hidden(jepa_l1)
         )
-    pre_proj_l1 = (
-        output["pre_proj_1"]
-        if "pre_proj_1" in output
-        else _get_pre_proj_hidden(jepa_l1)
-    )
-    if pre_proj_l1 is not None:
-        telemetry[f"{stage}/erank/pre_proj_level1"] = compute_effective_rank(pre_proj_l1)
+        if pre_proj_l1 is not None:
+            telemetry[f"{stage}/erank/pre_proj_level1"] = compute_effective_rank(pre_proj_l1)
 
     batch_size = int(output["embed_1"].size(0))
     self.log_dict(telemetry, on_step=True, sync_dist=True, batch_size=batch_size)
