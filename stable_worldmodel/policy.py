@@ -407,7 +407,6 @@ class WorldModelPolicy(BasePolicy):
                 raise RuntimeError('Evaluation step budget exhausted.')
 
             self._policy_call_count += 1
-            print(f'policy call number: {self._policy_call_count}')
             outputs = self.solver(
                 info_dict,
                 steps_taken=self._steps_taken,

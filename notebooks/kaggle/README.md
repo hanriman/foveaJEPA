@@ -22,7 +22,7 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
 1. **Clones code from GitHub:** Pulls `https://github.com/hanriman/foveaJEPA.git` (`BRANCH = "main"`) into `/kaggle/working/foveaJEPA`.
 2. **Disk-safe storage:** Downloads HDF5 datasets into `/tmp/hjepa_data` (`HJEPA_HOME`) and symlinks `/tmp/hjepa_data/ckpts -> /kaggle/working/ckpts` so checkpoints, logs, and eval outputs persist without hitting `/kaggle/working`'s 20 GB limit (`SAVE_EVERY_N_EPOCHS = 0`, `RESUME_EVERY_N_STEPS = 0`).
 3. **Auto GPU precision:** Uses `bf16-mixed` on Ampere+ GPUs (`SM >= 8.0`) and falls back automatically to `16-mixed` on Kaggle T4/P100.
-4. **Pipe-safe evaluation:** Streams `eval.py` output to `<EVAL_OUT_DIR>/eval.log` while polling `chunks/tasks_*.json` so verbose planner logs cannot block Kaggle's 64 KB Jupyter `stdout` pipe.
+4. **Pipe-safe training & evaluation:** Streams `main_hjepa.py` output to `train.log` (polling `spt/runs/**/summary.json` every 30s with `+trainer.enable_progress_bar=false`) and `eval.py` output to `<EVAL_OUT_DIR>/eval.log` (polling `chunks/tasks_*.json` every 10s) so verbose logs cannot block Kaggle's 64 KB Jupyter `stdout` pipe.
 5. **1-line arm switching (Cell 1):**
    - `ARM = "conv"` — native Conv2d baseline (no IDM)
    - `ARM = "depatch"` — DePatch without IDM

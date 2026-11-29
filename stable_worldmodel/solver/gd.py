@@ -233,8 +233,6 @@ class GradientSolver(torch.nn.Module):
         if planning_horizon is None:
             planning_horizon = self.horizon
 
-        print(f"level {self.level} planning horizon: {planning_horizon }")
-
         prior_stats = self._get_action_prior_stats()
         if self.model.level > 1:
             assert prior_stats is not None, (
@@ -430,9 +428,6 @@ class GradientSolver(torch.nn.Module):
             info_dict, outputs['actions']
         )
         end_time = time.time()
-        print(
-            f'GradientSolver.solve completed in {end_time - start_time:.4f} seconds.'
-        )
 
         self.solve_records.append({
             'level': int(getattr(self, 'level', 1)),

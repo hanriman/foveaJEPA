@@ -362,7 +362,10 @@ def _run_chunked_eval(
             gen.manual_seed(seed + start)
         # shallow per-episode copies: evaluate_from_dataset reassigns their columns in place
         chunk = {**payload, "data": [dict(ep) for ep in payload["data"][start:end]], "episodes_idx": ep_idx[start:end]}
-        world = swm.World(**{**world_cfg, "num_envs": end - start}, image_shape=image_shape)
+        world = swm.World(
+            **{**world_cfg, "num_envs": end - start, "verbose": 1 if start == 0 else 0},
+            image_shape=image_shape,
+        )
         try:
             world.set_policy(policy)
             t0 = time.time()
