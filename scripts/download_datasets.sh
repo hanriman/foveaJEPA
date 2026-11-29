@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Download Push-T 5k and/or Visual AntMaze 10k HDF5 datasets from HuggingFace into $HJEPA_HOME.
+# Download HDF5 datasets from HuggingFace into $HJEPA_HOME.
 # Usage:
 #   bash scripts/download_datasets.sh pusht
 #   bash scripts/download_datasets.sh ant
-#   bash scripts/download_datasets.sh all
+#   bash scripts/download_datasets.sh fourroom
+#   bash scripts/download_datasets.sh cube
+#   bash scripts/download_datasets.sh all   # downloads pusht + ant (lightweight subsets)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,9 +21,11 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   fi
 fi
 
-TARGET="${1:-all}"  # pusht | ant | all
+TARGET="${1:-all}"  # pusht | ant | fourroom | cube | all
 PUSHT_HF_REPO="${PUSHT_HF_REPO:-Hanifanrn/pusht-5k}"
 ANT_HF_REPO="${ANT_HF_REPO:-Hanifanrn/antmaze-10k}"
+FOURROOM_HF_REPO="${FOURROOM_HF_REPO:-jepa-world-models/h-jepa}"
+CUBE_HF_REPO="${CUBE_HF_REPO:-quentinll/lewm-cube}"
 
 download_hf_files() {
   local repo_id=$1
@@ -75,6 +79,62 @@ if [[ "${TARGET}" == "ant" || "${TARGET}" == "all" ]]; then
   if [[ -f "${HJEPA_HOME}/SHA256SUMS" ]]; then
     cp -f "${HJEPA_HOME}/SHA256SUMS" "${HJEPA_HOME}/SHA256SUMS.ant"
     (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS.ant)
+  fi
+fi
+
+if [[ "${TARGET}" == "fourroom" ]]; then
+  download_hf_files "${FOURROOM_HF_REPO}" \
+    "fourroom_tp35_d1.h5" \
+    "fourroom_tp35_d1_val.h5" \
+    "SHA256SUMS"
+  if [[ -f "${HJEPA_HOME}/SHA256SUMS" ]]; then
+    cp -f "${HJEPA_HOME}/SHA256SUMS" "${HJEPA_HOME}/SHA256SUMS.fourroom"
+    (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS.fourroom)
+  fi
+fi
+
+if [[ "${TARGET}" == "cube" ]]; then
+  if [[ -f "${HJEPA_HOME}/cube_single_expert_train.h5" && -f "${HJEPA_HOME}/cube_single_expert_val.h5" ]]; then
+    echo "Found existing cube_single_expert_{train,val}.h5 in ${HJEPA_HOME}; skipping download."
+  else
+    has_presplit=$("${PYTHON_BIN}" - "${CUBE_HF_REPO}" <<'EOF'
+import sys
+from huggingface_hub import HfApi
+
+files = set(HfApi().list_repo_files(sys.argv[1], repo_type="dataset"))
+print(int("cube_single_expert_train.h5" in files and "cube_single_expert_val.h5" in files))
+EOF
+)
+    if [[ "${has_presplit}" == "1" ]]; then
+      download_hf_files "${CUBE_HF_REPO}" \
+        "cube_single_expert_train.h5" \
+        "cube_single_expert_val.h5" \
+        "SHA256SUMS"
+      if [[ -f "${HJEPA_HOME}/SHA256SUMS" ]]; then
+        cp -f "${HJEPA_HOME}/SHA256SUMS" "${HJEPA_HOME}/SHA256SUMS.cube"
+        (cd "${HJEPA_HOME}" && sha256sum -c --ignore-missing SHA256SUMS.cube)
+      fi
+    else
+      if [[ ! -f "${HJEPA_HOME}/cube_single_expert.h5" ]]; then
+        cube_url=$("${PYTHON_BIN}" - "${CUBE_HF_REPO}" <<'EOF'
+import sys
+from huggingface_hub import hf_hub_url
+print(hf_hub_url(repo_id=sys.argv[1], filename="cube_single_expert.tar.zst", repo_type="dataset"))
+EOF
+)
+        if command -v curl >/dev/null 2>&1 && command -v unzstd >/dev/null 2>&1; then
+          echo "Streaming ${cube_url} directly into tar -I unzstd -> ${HJEPA_HOME} (avoids storing 46.2 GB archive on disk)..."
+          curl -fL --retry 5 --retry-delay 5 "${cube_url}" | tar --use-compress-program=unzstd -xf - -C "${HJEPA_HOME}"
+        else
+          download_hf_files "${CUBE_HF_REPO}" "cube_single_expert.tar.zst"
+          tar --use-compress-program=unzstd -xf "${HJEPA_HOME}/cube_single_expert.tar.zst" -C "${HJEPA_HOME}"
+          rm -f "${HJEPA_HOME}/cube_single_expert.tar.zst"
+        fi
+      fi
+      echo "Splitting cube_single_expert.h5 into train (9,800 eps) and val (200 eps)..."
+      "${PYTHON_BIN}" "${REPO_ROOT}/scripts/data/split_cube.py"
+      rm -f "${HJEPA_HOME}/cube_single_expert.h5"
+    fi
   fi
 fi
 
