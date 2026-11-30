@@ -978,3 +978,85 @@ def test_eval_chunk_sharding_partition():
         _select_chunk_shard(chunks, num_shards=2, shard_idx=None)
     with pytest.raises(ValueError):
         _select_chunk_shard(chunks, num_shards=2, shard_idx=2)
+
+
+def test_idm_action_agg_mean_shape_and_grad():
+    """idm_action_agg='mean' averages frameskip sub-actions and delivers gradients into DePatch."""
+    from hjepa_utils import aggregate_level1_idm_action, resolve_level1_idm_action_agg
+
+    torch.manual_seed(11)
+    cfg = _make_sim_cfg(
+        num_levels=1,
+        img_size=64,
+        patch_size=4,
+        patch_type="depatch",
+        depatch_sample_k=4,
+        idm_levels=[1],
+        lambda_idm_l1=1.0,
+    )
+    assert resolve_level1_idm_action_agg(cfg) == "stack"
+    cfg.idm_action_agg = "mean"
+    assert resolve_level1_idm_action_agg(cfg) == "mean"
+
+    model, losses = create_world_model(cfg)
+    jepa1 = model.get_level(1)
+    # Output dim must be action_dim=2, not frameskip*action_dim=10
+    assert jepa1.idm_loss_fn.idm.model[-1].out_features == 2
+
+    raw_act = torch.arange(2 * 4 * 10, dtype=torch.float32).reshape(2, 4, 10)
+    mean_act = aggregate_level1_idm_action(cfg, raw_act)
+    assert mean_act.shape == (2, 4, 2)
+    assert torch.allclose(mean_act, raw_act.reshape(2, 4, 5, 2).mean(dim=2))
+
+    # Full forward + backward delivers finite non-zero gradients into DePatch offset_net
+    mod = _DummyModule(model, losses)
+    batch = {
+        "pixels_level1": torch.randn(2, 4, 3, 64, 64),
+        "action_level1": torch.randn(2, 4, 10),
+    }
+    out = hjepa_forward(mod, batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert "idm_loss_level1" in out and torch.isfinite(out["idm_loss_level1"])
+    out["loss"].backward()
+    depatch = _find_depatch_module(jepa1)
+    assert depatch.offset_net.head.weight.grad is not None
+    assert depatch.offset_net.head.weight.grad.abs().max().item() > 0.0
+
+    cfg.idm_action_agg = "invalid_mode"
+    with pytest.raises(ValueError):
+        resolve_level1_idm_action_agg(cfg)
+
+
+def test_probe_latents_metrics_on_synthetic_data():
+    """Verify episode-disjoint Ridge probing and goal-distance correlation on synthetic data."""
+    import numpy as np
+    from scripts.probe_latents import (
+        compute_goal_distance_correlations,
+        fit_episode_disjoint_ridge_probe,
+    )
+
+    rng = np.random.default_rng(0)
+    n_eps, ep_len = 20, 20
+    ep_ids = np.repeat(np.arange(n_eps), ep_len)
+    step_ids = np.tile(np.arange(ep_len) * 5, n_eps)
+
+    # True 2D linear trajectory positions encoded linearly in 16D latent space + noise distractor
+    pos = np.cumsum(rng.normal(size=(n_eps, ep_len, 2)), axis=1).reshape(-1, 2)
+    proj = rng.normal(size=(2, 16))
+    embs = pos @ proj + 0.01 * rng.normal(size=(len(pos), 16))
+    noise_distractor = rng.normal(size=(len(pos), 2))
+
+    r_pos = fit_episode_disjoint_ridge_probe(embs, pos, ep_ids, seed=42)
+    r_dist = fit_episode_disjoint_ridge_probe(embs, noise_distractor, ep_ids, seed=42)
+    assert r_pos["r2"] > 0.99 and r_pos["nmse"] < 0.01
+    assert r_dist["r2"] < 0.15
+
+    gd = compute_goal_distance_correlations(
+        embs,
+        {"xy": pos, "distractor0_xy": noise_distractor},
+        ep_ids,
+        step_ids,
+        deltas=(5, 15, 30),
+        seed=42,
+    )
+    assert gd["xy"]["pooled"]["spearman_rho"] > 0.85
+    assert abs(gd["distractor0_xy"]["pooled"]["spearman_rho"]) < 0.25

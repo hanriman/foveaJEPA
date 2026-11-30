@@ -28,7 +28,7 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
    - `ARM = "depatch"` — DePatch without IDM
    - `ARM = "conv_idm"` — matched Conv2d + IDM control (`LAMBDA_IDM_L1 = 1.0` default)
    - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM, `LAMBDA_IDM_L1 = 1.0` default)
-6. **End-to-end outputs:** Runs `pytest` sanity gate → training → closed-loop planning eval (`eval.py`) → `spt/runs/**/metrics.csv` telemetry curves + `viz_depatch.py` foveation overlays → exports `/kaggle/working/<stem>_results.zip`.
+6. **End-to-end outputs:** Runs `pytest` sanity gate → training → closed-loop planning eval (`eval.py`, auto-resuming `EVAL_OUT_DIR/chunks/` when `SKIP_TRAINING=True`) → `spt/runs/**/metrics.csv` telemetry curves + `viz_depatch.py` foveation overlays + `probe_latents.py` 3-in-1 offline latent x-ray (Ridge state probing `R²/NMSE`, `H=1..20` open-loop rollout error, and goal-distance Spearman `ρ`) → exports `/kaggle/working/<stem>_results.zip`.
 
 ## Paper-Exact Full-Run Defaults vs. Quick Smoke Tests
 All 8 notebooks default to **paper-exact training & eval settings** (`GLOBAL_BATCH_SIZE = 128`, `LIMIT_TRAIN_BATCHES = None`, `LIMIT_VAL_BATCHES = 50`, `NUM_EVAL = 50`, `EVAL_NUM_SAMPLES = None`, and paper `MAX_EPOCHS`: Push-T `10/9`, FourRoom `10/7`, AntMaze `7/5`, Cube `10/8`).

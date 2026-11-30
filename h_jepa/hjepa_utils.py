@@ -129,6 +129,33 @@ def resolve_level_idm_cfg(cfg, level: int) -> tuple[float, int, str]:
     return idm_coeff, hidden_dim, input_mode
 
 
+def resolve_level1_idm_action_agg(cfg) -> str:
+    """Resolve Level-1 IDM action aggregation ('stack' or 'mean')."""
+    agg = str(cfg.get("idm_action_agg", "stack")).lower()
+    if agg not in ("stack", "mean"):
+        raise ValueError(
+            f"Invalid idm_action_agg {agg!r}. Choose from ('stack', 'mean')."
+        )
+    return agg
+
+
+def aggregate_level1_idm_action(cfg, action_level1: torch.Tensor) -> torch.Tensor:
+    """Aggregate stacked Level-1 actions (B, T, frameskip * A) -> (B, T, A) when 'mean'."""
+    agg = resolve_level1_idm_action_agg(cfg)
+    if agg == "stack":
+        return action_level1
+    frameskip = int(cfg.data.dataset.level1.frameskip)
+    action_dim = int(cfg.level1.wm.action_dim)
+    if action_level1.size(-1) != frameskip * action_dim:
+        raise ValueError(
+            f"Expected action_level1 last dim {frameskip * action_dim} "
+            f"(frameskip={frameskip} * action_dim={action_dim}), got {action_level1.size(-1)}."
+        )
+    return action_level1.reshape(
+        *action_level1.shape[:-1], frameskip, action_dim
+    ).mean(dim=-2)
+
+
 def _loss_components(loss_cfg):
     components = {name: loss_cfg[name] for name in ("embed", "pixel", "proprio") if name in loss_cfg}
     return components or {"embed": loss_cfg}
@@ -296,7 +323,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             else:
                 idm_emb = emb
             if level == 1 and "action_level1" in output:
-                idm_action = output["action_level1"]
+                idm_action = aggregate_level1_idm_action(cfg, output["action_level1"])
             elif level > 1 and f"latent_action_{level}" in output:
                 idm_action = output[f"latent_action_{level}"]
             else:
@@ -506,9 +533,12 @@ def create_world_model(cfg):
             else:
                 idm_state_dim = int(embed_dim)
             if level == 1:
-                idm_action_dim = int(cfg.data.dataset.level1.frameskip) * int(
-                    cfg.level1.wm.action_dim
-                )
+                if resolve_level1_idm_action_agg(cfg) == "mean":
+                    idm_action_dim = int(cfg.level1.wm.action_dim)
+                else:
+                    idm_action_dim = int(cfg.data.dataset.level1.frameskip) * int(
+                        cfg.level1.wm.action_dim
+                    )
             elif "action_encoder" in level_cfg and "output_dim" in level_cfg.action_encoder:
                 idm_action_dim = int(level_cfg.action_encoder.output_dim)
             elif "action_dim" in level_cfg.predictor:

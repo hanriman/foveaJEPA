@@ -88,6 +88,7 @@ idm_levels: []
 lambda_idm_l1: 0.0
 idm_input_mode: concat
 idm_hidden_dim: 256
+idm_action_agg: stack
 level1:
   lr: 5.0e-05
   wm:
