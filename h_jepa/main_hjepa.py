@@ -119,11 +119,13 @@ class DePatchGradNormCallback(pl.Callback):
             return
         total_sq = sum((g * g).sum() for g in grads)
         grad_norm = torch.sqrt(total_sq)
+        # DDP has already all-reduced p.grad across ranks before optimizer.step(),
+        # so grad_norm is identical across ranks; skip redundant NCCL sync_dist.
         pl_module.log(
             "train/depatch/offset_grad_norm",
             grad_norm,
             on_step=True,
-            sync_dist=True,
+            sync_dist=False,
         )
 
 
