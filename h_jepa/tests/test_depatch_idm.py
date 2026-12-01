@@ -1078,7 +1078,8 @@ def _set_loopback_gloo_ifname() -> None:
         os.environ["GLOO_SOCKET_IFNAME"] = "lo0" if sys.platform == "darwin" else "lo"
 
 
-def _sigreg_ddp_worker(rank: int, world_size: int, port: int, x_full_np, result_queue) -> None:
+def _sigreg_ddp_worker(rank: int, world_size: int, port: int, x_full_np, out_dir: str) -> None:
+    from datetime import timedelta
     import warnings
     import torch.distributed as dist
     from loss import SIGReg
@@ -1089,6 +1090,7 @@ def _sigreg_ddp_worker(rank: int, world_size: int, port: int, x_full_np, result_
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=world_size,
+        timeout=timedelta(seconds=30),
     )
     try:
         torch.manual_seed(123)
@@ -1108,12 +1110,16 @@ def _sigreg_ddp_worker(rank: int, world_size: int, port: int, x_full_np, result_
         ]
         # DDP divides gradients by world_size; scale here to match global-batch gradient
         grad_scaled = (x_local.grad.detach() / world_size).numpy()
-        result_queue.put((rank, float(loss.item()), grad_scaled, autograd_warns))
+        torch.save(
+            {"rank": rank, "loss": float(loss.item()), "grad": grad_scaled, "warns": autograd_warns},
+            Path(out_dir) / f"sigreg_rank{rank}.pt",
+        )
     finally:
         dist.destroy_process_group()
 
 
-def _l2_depatch_ddp_worker(rank: int, world_size: int, port: int, result_queue) -> None:
+def _l2_depatch_ddp_worker(rank: int, world_size: int, port: int, out_dir: str) -> None:
+    from datetime import timedelta
     import warnings
     import torch.distributed as dist
     from torch.nn.parallel import DistributedDataParallel as DDP
@@ -1124,6 +1130,7 @@ def _l2_depatch_ddp_worker(rank: int, world_size: int, port: int, result_queue) 
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=world_size,
+        timeout=timedelta(seconds=30),
     )
     try:
         torch.manual_seed(42 + rank)
@@ -1171,7 +1178,10 @@ def _l2_depatch_ddp_worker(rank: int, world_size: int, port: int, result_queue) 
             autograd_warns = [
                 str(w.message) for w in caught if "c10d::allreduce_" in str(w.message)
             ]
-        result_queue.put((rank, float(out["loss"].item()), autograd_warns))
+        torch.save(
+            {"rank": rank, "loss": float(out["loss"].item()), "warns": autograd_warns},
+            Path(out_dir) / f"l2_rank{rank}.pt",
+        )
     finally:
         dist.destroy_process_group()
 
@@ -1215,7 +1225,7 @@ def test_depatch_checkpoint_grid_sample_and_no_mask_token_parity():
         assert torch.allclose(p1.grad, p2.grad, atol=1e-5), f"Grad mismatch on {n1}"
 
 
-def test_sigreg_ddp_gradient_equivalence_and_zero_autograd_warnings():
+def test_sigreg_ddp_gradient_equivalence_and_zero_autograd_warnings(tmp_path):
     """Verify coalesced no-grad SIGReg all_reduce matches global-batch gradients with zero autograd warnings."""
     import numpy as np
     import torch.multiprocessing as mp
@@ -1233,31 +1243,30 @@ def test_sigreg_ddp_gradient_equivalence_and_zero_autograd_warnings():
     grad_ref = x_ref.grad.detach().numpy()
 
     port = _find_free_port()
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    mp.spawn(_sigreg_ddp_worker, args=(2, port, x_full_np, q), nprocs=2, join=True)
-    results = sorted([q.get() for _ in range(2)], key=lambda item: item[0])
+    mp.spawn(_sigreg_ddp_worker, args=(2, port, x_full_np, str(tmp_path)), nprocs=2, join=True)
+    results = [
+        torch.load(tmp_path / f"sigreg_rank{r}.pt", map_location="cpu", weights_only=False)
+        for r in range(2)
+    ]
 
-    for rank, loss_val, _, warns in results:
-        assert not warns, f"Rank {rank} emitted c10d::allreduce_ warning: {warns}"
-        assert loss_val == pytest.approx(float(loss_ref.item()), rel=1e-5, abs=1e-5)
+    for res in results:
+        assert not res["warns"], f"Rank {res['rank']} emitted c10d::allreduce_ warning: {res['warns']}"
+        assert res["loss"] == pytest.approx(float(loss_ref.item()), rel=1e-5, abs=1e-5)
 
-    grad_ddp = np.concatenate([r[2] for r in results], axis=1)
+    grad_ddp = np.concatenate([r["grad"] for r in results], axis=1)
     assert np.allclose(grad_ddp, grad_ref, atol=1e-5, rtol=1e-4)
 
 
-def test_l2_depatch_ddp_no_unused_parameters():
+def test_l2_depatch_ddp_no_unused_parameters(tmp_path):
     """Verify 2-rank DDP with find_unused_parameters=False runs L2 DePatch+IDM cleanly."""
     import torch.multiprocessing as mp
 
     port = _find_free_port()
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    mp.spawn(_l2_depatch_ddp_worker, args=(2, port, q), nprocs=2, join=True)
-    results = [q.get() for _ in range(2)]
-    for rank, loss_val, warns in results:
-        assert not warns, f"Rank {rank} emitted c10d::allreduce_ warning: {warns}"
-        assert loss_val == loss_val and loss_val >= 0.0
+    mp.spawn(_l2_depatch_ddp_worker, args=(2, port, str(tmp_path)), nprocs=2, join=True)
+    for r in range(2):
+        res = torch.load(tmp_path / f"l2_rank{r}.pt", map_location="cpu", weights_only=False)
+        assert not res["warns"], f"Rank {res['rank']} emitted c10d::allreduce_ warning: {res['warns']}"
+        assert res["loss"] == res["loss"] and res["loss"] >= 0.0
 
 
 def test_select_device_auto_avoids_mps():
