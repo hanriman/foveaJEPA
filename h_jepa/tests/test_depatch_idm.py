@@ -1060,3 +1060,210 @@ def test_probe_latents_metrics_on_synthetic_data():
     )
     assert gd["xy"]["pooled"]["spearman_rho"] > 0.85
     assert abs(gd["distractor0_xy"]["pooled"]["spearman_rho"]) < 0.25
+
+
+def _find_free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _set_loopback_gloo_ifname() -> None:
+    import os
+    import sys
+
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo0" if sys.platform == "darwin" else "lo"
+
+
+def _sigreg_ddp_worker(rank: int, world_size: int, port: int, x_full_np, result_queue) -> None:
+    import warnings
+    import torch.distributed as dist
+    from loss import SIGReg
+
+    _set_loopback_gloo_ifname()
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(123)
+        sigreg = SIGReg(knots=17, num_proj=32)
+        b_local = x_full_np.shape[1] // world_size
+        x_local = torch.tensor(
+            x_full_np[:, rank * b_local : (rank + 1) * b_local, :],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loss = sigreg(x_local)
+            loss.backward()
+        autograd_warns = [
+            str(w.message) for w in caught if "c10d::allreduce_" in str(w.message)
+        ]
+        # DDP divides gradients by world_size; scale here to match global-batch gradient
+        grad_scaled = (x_local.grad.detach() / world_size).numpy()
+        result_queue.put((rank, float(loss.item()), grad_scaled, autograd_warns))
+    finally:
+        dist.destroy_process_group()
+
+
+def _l2_depatch_ddp_worker(rank: int, world_size: int, port: int, result_queue) -> None:
+    import warnings
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    _set_loopback_gloo_ifname()
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(42 + rank)
+        cfg = _make_sim_cfg(
+            num_levels=2,
+            img_size=64,
+            patch_size=4,
+            patch_type="depatch",
+            depatch_sample_k=4,
+            idm_levels=[1],
+            lambda_idm_l1=1.0,
+        )
+        cfg.level1.encoder.use_mask_token = False
+        cfg.level1.encoder.depatch_checkpoint_grid_sample = False
+
+        class _DDPWrap(torch.nn.Module):
+            def __init__(self, model, losses):
+                super().__init__()
+                self.model = model
+                for k, v in losses.items():
+                    setattr(self, k, v)
+
+            def log_dict(self, *args, **kwargs):
+                pass
+
+            def forward(self, batch):
+                return hjepa_forward(self, batch, "fit", cfg, normalize_batch=lambda b: None)
+
+        wm, losses = create_world_model(cfg)
+        ddp = DDP(_DDPWrap(wm, losses), find_unused_parameters=False, broadcast_buffers=True)
+        opt = torch.optim.AdamW(build_hjepa_param_groups(wm, cfg))
+
+        autograd_warns = []
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for _ in range(2):
+                batch = {
+                    "pixels_level1": torch.randn(2, 7, 3, 64, 64),
+                    "action_level1": torch.randn(2, 7, 10),
+                }
+                opt.zero_grad()
+                out = ddp(batch)
+                out["loss"].backward()
+                opt.step()
+            autograd_warns = [
+                str(w.message) for w in caught if "c10d::allreduce_" in str(w.message)
+            ]
+        result_queue.put((rank, float(out["loss"].item()), autograd_warns))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_depatch_checkpoint_grid_sample_and_no_mask_token_parity():
+    """Verify depatch_checkpoint_grid_sample=False matches True and use_mask_token=False removes mask_token."""
+    torch.manual_seed(0)
+    vit_ckpt = create_hf_vit(
+        size="tiny",
+        patch_size=4,
+        image_size=64,
+        use_mask_token=False,
+        patch_type="depatch",
+        depatch_sample_k=4,
+        depatch_checkpoint_grid_sample=True,
+    )
+    vit_nockpt = create_hf_vit(
+        size="tiny",
+        patch_size=4,
+        image_size=64,
+        use_mask_token=False,
+        patch_type="depatch",
+        depatch_sample_k=4,
+        depatch_checkpoint_grid_sample=False,
+    )
+    assert not hasattr(vit_ckpt.embeddings, "mask_token") or vit_ckpt.embeddings.mask_token is None
+    assert vit_ckpt.embeddings.patch_embeddings.checkpoint_grid_sample is True
+    assert vit_nockpt.embeddings.patch_embeddings.checkpoint_grid_sample is False
+    vit_nockpt.load_state_dict(vit_ckpt.state_dict())
+
+    x = torch.randn(2, 3, 64, 64)
+    out1 = vit_ckpt(x, interpolate_pos_encoding=True).last_hidden_state
+    out2 = vit_nockpt(x, interpolate_pos_encoding=True).last_hidden_state
+    assert torch.allclose(out1, out2, atol=1e-6)
+
+    out1.square().mean().backward()
+    out2.square().mean().backward()
+    for (n1, p1), (n2, p2) in zip(vit_ckpt.named_parameters(), vit_nockpt.named_parameters()):
+        assert n1 == n2
+        assert p1.grad is not None and p2.grad is not None
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5), f"Grad mismatch on {n1}"
+
+
+def test_sigreg_ddp_gradient_equivalence_and_zero_autograd_warnings():
+    """Verify coalesced no-grad SIGReg all_reduce matches global-batch gradients with zero autograd warnings."""
+    import numpy as np
+    import torch.multiprocessing as mp
+    from loss import SIGReg
+
+    rng = np.random.default_rng(7)
+    x_full_np = rng.standard_normal((4, 8, 16)).astype(np.float32)
+
+    # Single-process reference on the exact same random projection seed (123)
+    torch.manual_seed(123)
+    sigreg_ref = SIGReg(knots=17, num_proj=32)
+    x_ref = torch.tensor(x_full_np, dtype=torch.float32, requires_grad=True)
+    loss_ref = sigreg_ref(x_ref)
+    loss_ref.backward()
+    grad_ref = x_ref.grad.detach().numpy()
+
+    port = _find_free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_sigreg_ddp_worker, args=(2, port, x_full_np, q), nprocs=2, join=True)
+    results = sorted([q.get() for _ in range(2)], key=lambda item: item[0])
+
+    for rank, loss_val, _, warns in results:
+        assert not warns, f"Rank {rank} emitted c10d::allreduce_ warning: {warns}"
+        assert loss_val == pytest.approx(float(loss_ref.item()), rel=1e-5, abs=1e-5)
+
+    grad_ddp = np.concatenate([r[2] for r in results], axis=1)
+    assert np.allclose(grad_ddp, grad_ref, atol=1e-5, rtol=1e-4)
+
+
+def test_l2_depatch_ddp_no_unused_parameters():
+    """Verify 2-rank DDP with find_unused_parameters=False runs L2 DePatch+IDM cleanly."""
+    import torch.multiprocessing as mp
+
+    port = _find_free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_l2_depatch_ddp_worker, args=(2, port, q), nprocs=2, join=True)
+    results = [q.get() for _ in range(2)]
+    for rank, loss_val, warns in results:
+        assert not warns, f"Rank {rank} emitted c10d::allreduce_ warning: {warns}"
+        assert loss_val == loss_val and loss_val >= 0.0
+
+
+def test_select_device_auto_avoids_mps():
+    """Verify auto device selection avoids Apple Silicon MPS (grid_sample border unsupported)."""
+    from scripts.probe_latents import _select_device as probe_select_device
+    from scripts.viz_depatch import _select_device as viz_select_device
+
+    assert probe_select_device("auto").type in ("cuda", "cpu")
+    assert viz_select_device("auto").type in ("cuda", "cpu")

@@ -52,8 +52,8 @@ def _select_device(device_arg: str) -> torch.device:
         return torch.device(device_arg)
     if torch.cuda.is_available():
         return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
+    # Prefer CPU over Apple Silicon MPS in auto mode because DePatch uses
+    # F.grid_sample(..., padding_mode="border"), which MPS does not support.
     return torch.device("cpu")
 
 
@@ -124,17 +124,25 @@ def _extract_state_targets(h5_file: h5py.File, indices: np.ndarray) -> dict[str,
     return targets
 
 
-def _extract_proprio(h5_file: h5py.File, indices: np.ndarray, normalizer: dict | None) -> np.ndarray | None:
+def _load_all_proprio(h5_file: h5py.File, normalizer: dict | None) -> np.ndarray | None:
+    """Load and normalize the full proprio column once for fast indexed slicing."""
     keys = set(h5_file.keys())
     if "proprio" in keys:
-        raw = np.asarray(h5_file["proprio"][:], dtype=np.float32)[indices]
+        raw = np.asarray(h5_file["proprio"][:], dtype=np.float32)
         return _normalize_col(raw, normalizer, "proprio")
     if "qpos" in keys and "qvel" in keys:
-        qpos = np.asarray(h5_file["qpos"][:], dtype=np.float32)[indices, 2:]
-        qvel = np.asarray(h5_file["qvel"][:], dtype=np.float32)[indices]
+        qpos = np.asarray(h5_file["qpos"][:], dtype=np.float32)[:, 2:]
+        qvel = np.asarray(h5_file["qvel"][:], dtype=np.float32)
         raw = np.concatenate([qpos, qvel], axis=-1)
         return _normalize_col(raw, normalizer, "proprio")
     return None
+
+
+def _extract_proprio(h5_file: h5py.File, indices: np.ndarray, normalizer: dict | None) -> np.ndarray | None:
+    proprio_all = _load_all_proprio(h5_file, normalizer)
+    if proprio_all is None:
+        return None
+    return proprio_all[indices]
 
 
 @torch.no_grad()
@@ -263,6 +271,7 @@ def evaluate_open_loop_rollout(
     actions_all = np.asarray(h5_file["action"][:], dtype=np.float32)
     actions_norm = _normalize_col(actions_all, normalizer, "action")
     uses_proprio = hasattr(jepa.encoder, "pixel_encoder") and hasattr(jepa.encoder, "proprio_encoder")
+    proprio_all = _load_all_proprio(h5_file, normalizer) if uses_proprio else None
 
     max_ep_len = int(lengths.max())
     horizon = min(int(max_horizon), max(1, (max_ep_len // frameskip) - history_size))
@@ -297,7 +306,9 @@ def evaluate_open_loop_rollout(
             act_slice = actions_norm[g0 : g0 + span].reshape(total_frames, -1)
             act_list.append(act_slice)
             if uses_proprio:
-                prop_list.append(_extract_proprio(h5_file, np.asarray(frame_idxs), normalizer))
+                if proprio_all is None:
+                    raise ValueError("FusionEncoder checkpoint requires proprio, but none found in dataset.")
+                prop_list.append(proprio_all[np.asarray(frame_idxs)])
 
         pix_np = np.stack(pix_list, axis=0)  # (B, T, H, W, 3)
         pix_flat = pix_np.reshape(bsz * total_frames, *pix_np.shape[2:])
@@ -482,8 +493,11 @@ def _plot_xray(all_metrics: dict, out_path: Path) -> None:
     ax = axes[2]
     for lbl in labels:
         gd = all_metrics[lbl].get("goal_distance", {})
-        # Plot primary controllable target (xy on FourRoom, block_xy on Push-T)
-        primary_keys = [k for k in ("block_xy", "xy", "agent_xy", "distractor0_xy") if k in gd]
+        # Plot primary controllable target (xy on FourRoom/AntMaze, block_xy on Push-T, block_pos on Cube)
+        primary_keys = [
+            k for k in ("block_xy", "block_pos", "xy", "agent_xy", "effector_pos", "distractor0_xy")
+            if k in gd
+        ]
         for pk in primary_keys[:2]:
             by_dt = gd[pk].get("by_delta", {})
             dts = sorted(int(k[2:]) for k in by_dt)
@@ -575,7 +589,8 @@ def main() -> None:
             )
 
             pos_targets = {
-                k: v for k, v in targets.items() if k in ("xy", "distractor0_xy", "agent_xy", "block_xy", "block_pos")
+                k: v for k, v in targets.items()
+                if k in ("xy", "distractor0_xy", "agent_xy", "block_xy", "block_pos", "effector_pos")
             }
             goal_dist_res = compute_goal_distance_correlations(
                 embs["post_proj"],

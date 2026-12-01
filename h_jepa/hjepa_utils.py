@@ -347,9 +347,31 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
-        if level_loss.isnan():
-            raise ValueError(f"NaN loss encountered at level {level}!")
         total_loss = level_loss if total_loss is None else total_loss + level_loss
+
+    if total_loss is not None:
+        trainer = getattr(self, "_trainer", None)
+        precision_str = str(getattr(trainer, "precision", "")) if trainer is not None else ""
+        is_fp16_fit = stage == "fit" and precision_str.startswith("16")
+        if not torch.isfinite(total_loss):
+            if is_fp16_fit:
+                # Under 16-mixed AMP, transient FP16 overflows are handled cleanly by
+                # GradScaler skipping the optimizer step (keeping DDP ranks synchronized).
+                # Only abort if non-finite losses persist across consecutive steps.
+                bad_streak = int(getattr(self, "_consecutive_nonfinite_losses", 0)) + 1
+                self._consecutive_nonfinite_losses = bad_streak
+                if bad_streak >= 5:
+                    raise ValueError(
+                        f"Persistent non-finite loss ({bad_streak} consecutive 16-mixed steps)!"
+                    )
+            else:
+                for level in range(1, int(cfg.num_levels) + 1):
+                    lv_loss = output.get(f"loss_level{level}")
+                    if lv_loss is not None and not torch.isfinite(lv_loss):
+                        raise ValueError(f"NaN loss encountered at level {level}!")
+                raise ValueError("Non-finite total loss encountered!")
+        elif is_fp16_fit:
+            self._consecutive_nonfinite_losses = 0
 
     output["loss"] = total_loss
 

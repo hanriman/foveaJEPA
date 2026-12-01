@@ -102,12 +102,18 @@ class SIGReg(torch.nn.Module):
             cos, sin = x_t.cos().mean(-3), x_t.sin().mean(-3)
             n = proj_f.size(-2)
             if is_dist:
-                # untracked by autograd: each rank backprops its local ECF, DDP's grad average
-                # then yields the gradient of the global statistic
+                # Coalesced no-grad all_reduce + straight-through estimator:
+                # forward uses the global ECF mean while backward flows cleanly
+                # through the local ECF (DDP's 1/W grad average yields the exact
+                # global gradient) without triggering PyTorch's c10d::allreduce_
+                # autograd fallback warning.
                 world_size = torch.distributed.get_world_size()
-                for ecf in (cos, sin):
-                    torch.distributed.all_reduce(ecf)
-                    ecf.data.div_(world_size)
+                with torch.no_grad():
+                    stacked = torch.stack([cos.detach(), sin.detach()], dim=0)
+                    torch.distributed.all_reduce(stacked)
+                    stacked.div_(world_size)
+                cos = cos + (stacked[0] - cos.detach())
+                sin = sin + (stacked[1] - sin.detach())
                 n = n * world_size
             err = (cos - self.phi.float()).square() + sin.square()
             statistic = (err @ self.weights.float()) * n

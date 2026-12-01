@@ -37,7 +37,7 @@ from data import (
 
 # uuid
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -228,6 +228,12 @@ def run(cfg):
     val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
     val_cfg["shuffle"] = True
     val_cfg["drop_last"] = False
+    # Never keep validation DataLoader workers alive during training: persistent
+    # val workers pin ~1+ GB of prefetched batches in /dev/shm and ~1 GB of h5py
+    # chunk caches in RAM after sanity validation for the entire run.
+    val_cfg["persistent_workers"] = False
+    if int(val_cfg.get("num_workers", 0)) > 0 and val_cfg.get("prefetch_factor") is not None:
+        val_cfg["prefetch_factor"] = min(2, int(val_cfg["prefetch_factor"]))
     val_gen = torch.Generator().manual_seed(cfg.seed)
     val = DataLoader(val_dataset, **val_cfg, generator=val_gen)
 
@@ -355,11 +361,23 @@ def run(cfg):
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_every = cfg.get("resume_every_n_steps", 2000)
     resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
-    spt.set(requeue_checkpoint=not resume_every)  # lightning_resume/ already holds the full state
+    # Only enable spt's SLURM requeue last.ckpt when actually on SLURM; outside SLURM
+    # with resume_every=0 it would otherwise write a redundant ~266 MiB last.ckpt every epoch.
+    spt.set(requeue_checkpoint=bool(os.environ.get("SLURM_JOB_ID")) and not resume_every)
+
+    trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)
+    ddp_timeout_sec = cfg.get("ddp_timeout_sec", None)
+    if ddp_timeout_sec is not None and isinstance(trainer_kwargs.get("strategy"), str):
+        strat_name = trainer_kwargs["strategy"]
+        if strat_name in ("ddp", "ddp_find_unused_parameters_true"):
+            trainer_kwargs["strategy"] = pl.pytorch.strategies.DDPStrategy(
+                find_unused_parameters=(strat_name == "ddp_find_unused_parameters_true"),
+                timeout=timedelta(seconds=int(ddp_timeout_sec)),
+            )
 
     depatch_grad_norm_callback = DePatchGradNormCallback()
     trainer = pl.Trainer(
-        **cfg.trainer,
+        **trainer_kwargs,
         callbacks=[
         *resume_callbacks,
         debug_cleanup_callback,

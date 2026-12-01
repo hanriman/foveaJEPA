@@ -37,6 +37,7 @@ def create_hf_vit(
     depatch_reg_weight: float = 0.0,
     depatch_offset_lr_mult: float = 0.25,
     depatch_anti_alias: bool = True,
+    depatch_checkpoint_grid_sample: bool = True,
     **kwargs,
 ) -> nn.Module:
     """Build a HuggingFace ViT backbone with rigid Conv2d or DePatch patch stem.
@@ -86,6 +87,7 @@ def create_hf_vit(
             reg_weight=depatch_reg_weight,
             initializer_range=config.initializer_range,
             anti_alias=depatch_anti_alias,
+            checkpoint_grid_sample=depatch_checkpoint_grid_sample,
         )
 
     model.config.interpolate_pos_encoding = True

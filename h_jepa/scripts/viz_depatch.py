@@ -59,8 +59,8 @@ def _select_device(device_arg: str) -> torch.device:
         return torch.device(device_arg)
     if torch.cuda.is_available():
         return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
+    # Prefer CPU over Apple Silicon MPS in auto mode because DePatch uses
+    # F.grid_sample(..., padding_mode="border"), which MPS does not support.
     return torch.device("cpu")
 
 
