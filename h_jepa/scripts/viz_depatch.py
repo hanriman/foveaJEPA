@@ -222,6 +222,8 @@ def compute_foveation_concentration(
         "global_min_linear_scale": float(linear_scale.min()),
         "global_max_linear_scale": float(linear_scale.max()),
         "global_mean_area_scale": float(area_scale.mean()),
+        "global_zoom_in_frac": float((linear_scale < 0.99).mean()),
+        "global_zoom_out_frac": float((linear_scale > 1.01).mean()),
         "by_radius_px": {},
     }
 

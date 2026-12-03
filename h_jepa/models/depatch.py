@@ -106,6 +106,116 @@ class _OffsetNet(nn.Module):
         return self.head(h)
 
 
+def _factorize_patch_stride(patch_dim: int) -> tuple[int, int] | None:
+    """Factorize an even patch stride >= 4 into a 2-stage sub-patch pyramid (2, P // 2)."""
+    patch_dim = int(patch_dim)
+    if patch_dim >= 4 and patch_dim % 2 == 0:
+        return (2, patch_dim // 2)
+    return None
+
+
+class _GridSelfAttention2d(nn.Module):
+    """Lightweight Pre-LN multi-head self-attention over the GxG patch grid."""
+
+    def __init__(self, hidden_dim: int, num_heads: int = 2) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.num_heads = int(num_heads) if hidden_dim % int(num_heads) == 0 else 1
+        self.head_dim = self.hidden_dim // self.num_heads
+        self.norm = nn.LayerNorm(self.hidden_dim)
+        self.qkv = nn.Linear(self.hidden_dim, 3 * self.hidden_dim, bias=False)
+        self.out_proj = nn.Linear(self.hidden_dim, self.hidden_dim)
+        # Small non-zero init lets qkv receive non-zero gradients right on Step 2;
+        # Step-0 identity is guaranteed by the zero-initialized _OffsetNetV2.head.
+        nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, gh, gw = x.shape
+        n = gh * gw
+        tokens = x.flatten(2).transpose(1, 2)  # [B, N, C]
+        h = self.norm(tokens)
+        qkv = self.qkv(h).reshape(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        attn = attn.transpose(1, 2).reshape(b, n, c)
+        out = tokens + self.out_proj(attn)
+        return out.transpose(1, 2).reshape(b, c, gh, gw)
+
+
+class _OffsetNetV2(nn.Module):
+    """DePatch v2 offset predictor with 2-stage sub-patch stem, CoordConv, and grid MHSA.
+
+    Preserves sub-patch coordinates of small agents (2-stage factorized stem), injects
+    canonical grid coordinates (CoordConv), and enables global spatial communication
+    across all GxG cells via a 1-layer 2-head MHSA block before a zero-initialized head.
+    """
+
+    def __init__(
+        self,
+        in_chans: int,
+        hidden_dim: int,
+        patch_size: tuple[int, int],
+        grid_size: tuple[int, int],
+    ) -> None:
+        super().__init__()
+        hidden_dim = int(hidden_dim)
+        num_groups = 8 if hidden_dim % 8 == 0 else (4 if hidden_dim % 4 == 0 else 1)
+        patch_h, patch_w = patch_size
+        gh, gw = grid_size
+
+        fac_h = _factorize_patch_stride(patch_h)
+        fac_w = _factorize_patch_stride(patch_w)
+        if fac_h is not None and fac_w is not None:
+            s1_h, s2_h = fac_h
+            s1_w, s2_w = fac_w
+            mid_dim = max(16, hidden_dim // 2)
+            mid_groups = 8 if mid_dim % 8 == 0 else (4 if mid_dim % 4 == 0 else 1)
+            self.stem = nn.Sequential(
+                nn.Conv2d(in_chans, mid_dim, kernel_size=(4, 4), stride=(s1_h, s1_w), padding=(1, 1)),
+                nn.GroupNorm(mid_groups, mid_dim),
+                nn.GELU(),
+                nn.Conv2d(mid_dim, hidden_dim, kernel_size=(s2_h, s2_w), stride=(s2_h, s2_w)),
+                nn.GroupNorm(num_groups, hidden_dim),
+                nn.GELU(),
+            )
+        else:
+            self.stem = nn.Sequential(
+                nn.Conv2d(in_chans, hidden_dim, kernel_size=patch_size, stride=patch_size),
+                nn.GroupNorm(num_groups, hidden_dim),
+                nn.GELU(),
+            )
+
+        cy_1d = torch.linspace(-1.0 + 1.0 / gh, 1.0 - 1.0 / gh, gh, dtype=torch.float32)
+        cx_1d = torch.linspace(-1.0 + 1.0 / gw, 1.0 - 1.0 / gw, gw, dtype=torch.float32)
+        grid_cy, grid_cx = torch.meshgrid(cy_1d, cx_1d, indexing="ij")
+        self.register_buffer("coord_grid", torch.stack([grid_cx, grid_cy], dim=0).unsqueeze(0))
+
+        self.coord_fuse = nn.Sequential(
+            nn.Conv2d(hidden_dim + 2, hidden_dim, kernel_size=1),
+            nn.GroupNorm(num_groups, hidden_dim),
+            nn.GELU(),
+        )
+        self.local_ctx = nn.Sequential(
+            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
+            nn.GroupNorm(num_groups, hidden_dim),
+            nn.GELU(),
+        )
+        self.global_ctx = _GridSelfAttention2d(hidden_dim=hidden_dim, num_heads=2)
+        self.head = nn.Conv2d(hidden_dim, 4, kernel_size=1)
+        # CRITICAL: Exact zero init so Step 0 is an exact identity rigid grid.
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.stem(x)
+        coords = self.coord_grid.to(device=h.device, dtype=h.dtype).expand(h.size(0), -1, -1, -1)
+        h = self.coord_fuse(torch.cat([h, coords], dim=1))
+        h = h + self.local_ctx(h)
+        h = self.global_ctx(h)
+        return self.head(h)
+
+
 class DeformablePatchEmbed(nn.Module):
     """Fixed-token-count, fully differentiable Deformable Patch Embedding.
 
@@ -148,6 +258,10 @@ class DeformablePatchEmbed(nn.Module):
         initializer_range: float = 0.02,
         anti_alias: bool = True,
         checkpoint_grid_sample: bool = True,
+        offset_arch: str = "v1",
+        anti_alias_mode: str = "log2",
+        normalize_geom_feat: bool = False,
+        scale_balance_weight: float = 0.0,
     ) -> None:
         super().__init__()
         img_h, img_w = _to_2tuple(image_size)
@@ -157,9 +271,23 @@ class DeformablePatchEmbed(nn.Module):
                 f"image_size={(img_h, img_w)} must be divisible by patch_size={(patch_h, patch_w)}"
             )
 
+        offset_arch = str(offset_arch).lower()
+        if offset_arch not in ("v1", "v2"):
+            raise ValueError(f"offset_arch must be 'v1' or 'v2', got {offset_arch!r}")
+        anti_alias_mode = str(anti_alias_mode).lower()
+        if anti_alias_mode not in ("log2", "smoothstep"):
+            raise ValueError(
+                f"anti_alias_mode must be 'log2' or 'smoothstep', got {anti_alias_mode!r}"
+            )
+
         gh, gw = img_h // patch_h, img_w // patch_w
         if sample_k is None:
-            sample_k = 4 if min(patch_h, patch_w) <= 4 else 7
+            if min(patch_h, patch_w) <= 4:
+                sample_k = 4
+            elif offset_arch == "v2":
+                sample_k = 8
+            else:
+                sample_k = 7
         sample_k = int(sample_k)
         if sample_k < 1:
             raise ValueError(f"sample_k must be >= 1, got {sample_k}")
@@ -181,6 +309,10 @@ class DeformablePatchEmbed(nn.Module):
         self.checkpoint_grid_sample = bool(checkpoint_grid_sample)
         self.initializer_range = float(initializer_range)
         self.anti_alias = bool(anti_alias)
+        self.offset_arch = offset_arch
+        self.anti_alias_mode = anti_alias_mode
+        self.normalize_geom_feat = bool(normalize_geom_feat)
+        self.scale_balance_weight = float(scale_balance_weight)
 
         # Canonical grid centers and half-widths in [-1, 1] (align_corners=False)
         cy_1d = torch.linspace(-1.0 + 1.0 / gh, 1.0 - 1.0 / gh, gh, dtype=torch.float32)
@@ -199,11 +331,19 @@ class DeformablePatchEmbed(nn.Module):
         self.register_buffer("sub_u", sub_u.reshape(1, 1, sample_k * sample_k))
         self.register_buffer("sub_v", sub_v.reshape(1, 1, sample_k * sample_k))
 
-        self.offset_net = _OffsetNet(
-            in_chans=self.num_channels,
-            hidden_dim=int(offset_hidden_dim),
-            patch_size=self.patch_size,
-        )
+        if offset_arch == "v2":
+            self.offset_net = _OffsetNetV2(
+                in_chans=self.num_channels,
+                hidden_dim=int(offset_hidden_dim),
+                patch_size=self.patch_size,
+                grid_size=self.grid_size,
+            )
+        else:
+            self.offset_net = _OffsetNet(
+                in_chans=self.num_channels,
+                hidden_dim=int(offset_hidden_dim),
+                patch_size=self.patch_size,
+            )
 
         # Named `projection` to match HuggingFace ViTPatchEmbeddings.projection
         # (ViTModel.forward checks embeddings.patch_embeddings.projection.weight.dtype).
@@ -234,18 +374,26 @@ class DeformablePatchEmbed(nn.Module):
         self.last_patch_boxes: torch.Tensor | None = None
         self.last_metrics: dict[str, torch.Tensor] = {}
         self._last_reg_loss: torch.Tensor | None = None
+        self._last_scale_balance_loss: torch.Tensor | None = None
 
     def __getstate__(self):
         state = self.__dict__.copy()
         state["last_patch_boxes"] = None
         state["last_metrics"] = {}
         state["_last_reg_loss"] = None
+        state["_last_scale_balance_loss"] = None
         return state
 
     def pop_reg_loss(self) -> torch.Tensor | None:
         """Return and clear the differentiable deformation regularization scalar."""
         loss = self._last_reg_loss
         self._last_reg_loss = None
+        return loss
+
+    def pop_scale_balance_loss(self) -> torch.Tensor | None:
+        """Return and clear the differentiable per-frame zero-mean log-scale budget loss."""
+        loss = getattr(self, "_last_scale_balance_loss", None)
+        self._last_scale_balance_loss = None
         return loss
 
     def _sample_patches(
@@ -306,11 +454,18 @@ class DeformablePatchEmbed(nn.Module):
                     padding_mode="border",
                     align_corners=False,
                 )
-                alpha = torch.where(
-                    eff_stride > 2.0,
-                    torch.log2(eff_stride.clamp_min(2.0) * 0.5).clamp(0.0, 1.0),
-                    eff_stride.new_zeros(()),
-                )
+                aa_mode = getattr(self, "anti_alias_mode", "log2")
+                if aa_mode == "smoothstep":
+                    # C^1 smoothstep blend across eff_stride in [2.0, 4.0]: zero value and
+                    # zero slope at eff_stride <= 2.0 eliminates the Step-0 mipmap kink.
+                    t = ((eff_stride - 2.0) * 0.5).clamp(0.0, 1.0)
+                    alpha = t * t * (3.0 - 2.0 * t)
+                else:
+                    alpha = torch.where(
+                        eff_stride > 2.0,
+                        torch.log2(eff_stride.clamp_min(2.0) * 0.5).clamp(0.0, 1.0),
+                        eff_stride.new_zeros(()),
+                    )
                 alpha = alpha.unsqueeze(1).unsqueeze(-1)  # [B, 1, N, 1]
                 sampled = (1.0 - alpha) * sampled + alpha * sampled_mip1
 
@@ -373,7 +528,18 @@ class DeformablePatchEmbed(nn.Module):
             hw = self.hw_0 * sx
             hh = self.hh_0 * sy
 
-            geom_feat = torch.stack([eff_dx, eff_dy, log_sx, log_sy], dim=-1)  # [B, N, 4]
+            if getattr(self, "normalize_geom_feat", False):
+                geom_feat = torch.stack(
+                    [
+                        eff_dx / max(max_shift_x, 1e-6),
+                        eff_dy / max(max_shift_y, 1e-6),
+                        log_sx / max(log_max_scale, 1e-6),
+                        log_sy / max(log_max_scale, 1e-6),
+                    ],
+                    dim=-1,
+                )  # [B, N, 4], bound-normalized in [-1, 1]
+            else:
+                geom_feat = torch.stack([eff_dx, eff_dy, log_sx, log_sy], dim=-1)  # [B, N, 4]
 
             with torch.no_grad():
                 self.last_patch_boxes = torch.stack([cx, cy, hw, hh], dim=-1).detach()
@@ -384,6 +550,8 @@ class DeformablePatchEmbed(nn.Module):
                     "mean_scale": scale_geo.mean().detach(),
                     "min_scale": scale_geo.min().detach(),
                     "max_scale": scale_geo.max().detach(),
+                    "zoom_in_frac": (scale_geo < 0.99).float().mean().detach(),
+                    "zoom_out_frac": (scale_geo > 1.01).float().mean().detach(),
                 }
 
             if self.reg_weight > 0.0:
@@ -401,6 +569,13 @@ class DeformablePatchEmbed(nn.Module):
                 ).mean()
             else:
                 self._last_reg_loss = None
+
+            if getattr(self, "scale_balance_weight", 0.0) > 0.0:
+                self._last_scale_balance_loss = (
+                    log_sx.mean(dim=1).square() + log_sy.mean(dim=1).square()
+                ).mean()
+            else:
+                self._last_scale_balance_loss = None
 
         use_ckpt = (
             self.checkpoint_grid_sample

@@ -29,15 +29,20 @@ def create_hf_vit(
     image_size: int = 224,
     use_mask_token: bool = True,
     patch_type: str = "conv",
+    depatch_version: str = "v1",
     depatch_sample_k: int | None = None,
     depatch_max_shift_patches: float = 1.5,
     depatch_max_scale: float = 2.0,
     depatch_offset_hidden_dim: int = 64,
     depatch_use_norm: bool = False,
     depatch_reg_weight: float = 0.0,
-    depatch_offset_lr_mult: float = 0.25,
+    depatch_offset_lr_mult: float | None = None,
     depatch_anti_alias: bool = True,
     depatch_checkpoint_grid_sample: bool = True,
+    depatch_offset_arch: str | None = None,
+    depatch_anti_alias_mode: str | None = None,
+    depatch_normalize_geom_feat: bool | None = None,
+    depatch_scale_balance_weight: float | None = None,
     **kwargs,
 ) -> nn.Module:
     """Build a HuggingFace ViT backbone with rigid Conv2d or DePatch patch stem.
@@ -46,7 +51,7 @@ def create_hf_vit(
         - Dosovitskiy et al. (2021), ViT (arXiv:2010.11929).
         - Chen et al. (2021), DPT (arXiv:2107.14467) when ``patch_type='depatch'``.
     """
-    del depatch_offset_lr_mult  # Consumed by optimizer factory in main_hjepa.py
+    del depatch_offset_lr_mult  # Consumed by optimizer factory in hjepa_utils.py
     if size not in VIT_SIZE_CONFIGS:
         raise ValueError(
             f"Invalid size '{size}'. Choose from {list(VIT_SIZE_CONFIGS.keys())}"
@@ -57,6 +62,34 @@ def create_hf_vit(
         raise ValueError(
             f"Invalid patch_type '{patch_type}'. Choose from ('conv', 'depatch')"
         )
+
+    depatch_version = str(depatch_version).lower()
+    if depatch_version not in ("v1", "v2"):
+        raise ValueError(
+            f"Invalid depatch_version '{depatch_version}'. Choose from ('v1', 'v2')"
+        )
+
+    is_v2 = depatch_version == "v2"
+    offset_arch = (
+        str(depatch_offset_arch).lower()
+        if depatch_offset_arch is not None
+        else ("v2" if is_v2 else "v1")
+    )
+    anti_alias_mode = (
+        str(depatch_anti_alias_mode).lower()
+        if depatch_anti_alias_mode is not None
+        else ("smoothstep" if is_v2 else "log2")
+    )
+    normalize_geom_feat = (
+        bool(depatch_normalize_geom_feat)
+        if depatch_normalize_geom_feat is not None
+        else is_v2
+    )
+    scale_balance_weight = (
+        float(depatch_scale_balance_weight)
+        if depatch_scale_balance_weight is not None
+        else (0.01 if is_v2 else 0.0)
+    )
 
     config_params = dict(VIT_SIZE_CONFIGS[size])
     config_params["intermediate_size"] = config_params["hidden_size"] * 4
@@ -88,6 +121,10 @@ def create_hf_vit(
             initializer_range=config.initializer_range,
             anti_alias=depatch_anti_alias,
             checkpoint_grid_sample=depatch_checkpoint_grid_sample,
+            offset_arch=offset_arch,
+            anti_alias_mode=anti_alias_mode,
+            normalize_geom_feat=normalize_geom_feat,
+            scale_balance_weight=scale_balance_weight,
         )
 
     model.config.interpolate_pos_encoding = True

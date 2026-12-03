@@ -27,7 +27,7 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
    - `ARM = "conv"` — native Conv2d baseline (no IDM)
    - `ARM = "depatch"` — DePatch without IDM
    - `ARM = "conv_idm"` — matched Conv2d + IDM control (`LAMBDA_IDM_L1 = 1.0` default)
-   - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM, `LAMBDA_IDM_L1 = 1.0` default)
+   - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM, `LAMBDA_IDM_L1 = 1.0` default; notebooks default to `DEPATCH_VERSION = "v2"` with `_v2` checkpoint tagging so `v1` and `v2` runs never collide)
 6. **End-to-end outputs:** Runs `pytest` sanity gate → training → closed-loop planning eval (`eval.py`, auto-resuming `EVAL_OUT_DIR/chunks/` when `SKIP_TRAINING=True`) → `spt/runs/**/metrics.csv` telemetry curves + `viz_depatch.py` foveation overlays + `probe_latents.py` 3-in-1 offline latent x-ray (Ridge state probing `R²/NMSE`, `H=1..20` open-loop rollout error, and goal-distance Spearman `ρ`) → exports `/kaggle/working/<stem>_results.zip`.
 
 ## Paper-Exact Full-Run Defaults vs. Quick Smoke Tests

@@ -92,16 +92,19 @@ level1:
     embed_dim: 192
     use_proprio: false
     action_dim: 2
+    predictor_action_noise_std: 0.0
   encoder:
     type: vit
     scale: ${encoder_scale}
     use_mask_token: false
     patch_type: conv
-    depatch_sample_k: 7
+    depatch_version: v1
+    depatch_sample_k: null
     depatch_max_shift_patches: 1.5
     depatch_max_scale: 2.0
-    depatch_offset_lr_mult: 0.25
+    depatch_offset_lr_mult: null
     depatch_reg_weight: 0.0
+    depatch_scale_balance_weight: null
     depatch_anti_alias: true
     depatch_checkpoint_grid_sample: true
     projector:

@@ -365,23 +365,24 @@ FoveaJEPA modifies **only** the Level-1 ViT patch stem, Level-1 IDM wiring, opti
 
 ### 4.1 Deformable Patch Embedding (`models/depatch.py`)
 
-When `patch_type: depatch` is enabled on the Level-1 ViT config (`models/encoders/hf_vit.py:create_hf_vit`), `ViTModel.embeddings.patch_embeddings` is swapped for `DeformablePatchEmbed`, keeping `[CLS]`, `position_embeddings`, all ViT blocks, and the projector intact.
+When `patch_type: depatch` is enabled on the Level-1 ViT config (`models/encoders/hf_vit.py:create_hf_vit`), `ViTModel.embeddings.patch_embeddings` is swapped for `DeformablePatchEmbed`, keeping `[CLS]`, `position_embeddings`, all ViT blocks, and the projector intact. Both `depatch_version: v1` (legacy checkpoints) and `depatch_version: v2` are supported:
 
 ```
 pixel_values (B, 3, H, W)
-  ├─► _OffsetNet (stride-P stem + 2x 3x3 GroupNorm+GELU context convs + zero-init 1x1 head)
+  ├─► _OffsetNet (v1: stride-P stem + 2x 3x3 convs) or
+  │   _OffsetNetV2 (v2: 2-stage sub-patch stem + CoordConv + local 3x3 + 2-head grid MHSA)
   │     └─► float32 bounded (dx, dy, log_sx, log_sy) ─► clamped (cx, cy, hw, hh)
-  └─► float32 batched F.grid_sample (grid: [B, G*G, K*K, 2], align_corners=False)
+  └─► float32 batched F.grid_sample (grid: [B, G*G, K*K, 2], K=8 in v2 for P=14, align_corners=False)
         └─► projection Linear(3*K*K -> D) [+ optional LayerNorm]
-              + zero-init geom_pos_mlp(eff_dx, eff_dy, log_sx, log_sy)
+              + zero-init geom_pos_mlp (raw in v1; bound-normalized [-1, 1] in v2)
                 └─► patch tokens (B, G*G, D)
 ```
 
 Key invariants:
-- **Step-0 identity & init parity:** Both `_OffsetNet.head` and `geom_pos_mlp[-1]` are exact zero-initialized, `projection` uses variance-matched HF ViT initialization (`std = 0.02 * sqrt(P_h * P_w) / K`, zero bias), and the `K×K` sub-grid is cell-centered in `[-1 + 1/K, 1 - 1/K]`, yielding an exact uniform rigid grid at Step 0.
-- **Anti-aliasing & mixed-precision safety:** Coordinate transforms, `F.grid_sample`, and trilinear 2× mipmap anti-aliasing (Williams, 1983; active only when zoom-out stride `> 2 px`, no-op at Step 0) disable AMP autocast locally and execute in `float32` (portable across CUDA, CPU, and MPS), then cast back to match projection weights under `bf16-mixed`, pure `bf16`, and `16-mixed`.
-- **Optimizer param group & clipping:** `hjepa_utils.build_hjepa_param_groups` isolates `offset_net.parameters()` into `level1_depatch_offset` with `lr = level1.lr * depatch_offset_lr_mult` (default `0.25`), while `GradClipModule` clips `level1` and `level1_depatch_offset` jointly under one Level-1 norm budget when `grad_clip_per_level=true`.
-- **Clean serialization:** `DeformablePatchEmbed.__getstate__` and `ProjectedEncoder.__getstate__` strip transient batch caches (`last_patch_boxes`, `last_metrics`, `_last_reg_loss`, `last_pre_proj`) so `ModelObjectCallBack`'s `torch.save` never pickles stale batch tensors or autograd graphs.
+- **Step-0 identity & init parity:** Both `_OffsetNet`/`_OffsetNetV2.head` and `geom_pos_mlp[-1]` are exact zero-initialized, `projection` uses variance-matched HF ViT initialization (`std = 0.02 * sqrt(P_h * P_w) / K`, zero bias), and the `K×K` sub-grid is cell-centered in `[-1 + 1/K, 1 - 1/K]`, yielding an exact uniform rigid grid at Step 0.
+- **Anti-aliasing & mixed-precision safety:** Coordinate transforms, `F.grid_sample`, and trilinear 2× mipmap anti-aliasing (Williams, 1983) execute in `float32` (portable across CUDA, CPU, and MPS). In `v2`, setting `sample_k=8` on `P=14` lowers Step-0 stride to `1.75 < 2.0` and replaces the sharp `log2` hinge at `eff_stride = 2.0` with a `C^1` smoothstep blend over `[2.0, 4.0]`, eliminating the one-sided zoom-out kink while keeping full zoom-out anti-aliasing.
+- **Scale balance budget & optimizer grouping:** `v2` adds an optional per-frame zero-mean log-scale budget (`scale_balance_weight = 0.01`) that penalizes uniform zoom-out while remaining zero under balanced foveation (`s < 1` on foreground, `s > 1` on background). `hjepa_utils.build_hjepa_param_groups` isolates `offset_net.parameters()` into `level1_depatch_offset` with `lr = level1.lr * depatch_offset_lr_mult` (`0.25` default for `v1`, `1.0` default for `v2`), clipped jointly per level when `grad_clip_per_level=true`.
+- **Clean serialization:** `DeformablePatchEmbed.__getstate__` and `ProjectedEncoder.__getstate__` strip transient batch caches (`last_patch_boxes`, `last_metrics`, `_last_reg_loss`, `_last_scale_balance_loss`, `last_pre_proj`) so `ModelObjectCallBack`'s `torch.save` never pickles stale batch tensors or autograd graphs.
 
 ### 4.2 Level-1 Inverse Dynamics Modeling (`loss.py`, `hjepa_utils.py`)
 
@@ -393,8 +394,8 @@ Key invariants:
 ### 4.3 Training Telemetry & Foveation Inspection
 
 Every step logs:
-- Standard losses: `pred_loss_level1`, `sigreg_loss_level1`, `idm_loss_level1`, optional `depatch_reg_loss_level1` (bound-normalized, grid-size invariant).
-- DePatch geometry & gradients: `depatch/mean_shift` (in canonical patch units), `depatch/mean_scale`, `depatch/min_scale`, `depatch/max_scale`, and `train/depatch/offset_grad_norm` (via `DePatchGradNormCallback`).
+- Standard losses: `pred_loss_level1`, `sigreg_loss_level1`, `idm_loss_level1`, optional `depatch_reg_loss_level1` and `depatch_scale_balance_loss_level1`.
+- DePatch geometry & gradients: `depatch/mean_shift` (in canonical patch units), `depatch/mean_scale`, `depatch/min_scale`, `depatch/max_scale`, `depatch/zoom_in_frac`, `depatch/zoom_out_frac`, and `train/depatch/offset_grad_norm` (via `DePatchGradNormCallback`).
 - Representation rank: Uncentered **RankMe** (Garrido et al., ICML 2023) / Roy & Vetterli (2007) effective rank `erank/pre_proj_level1` (aligned cropped `[CLS]` `H`), `erank/post_proj_pixel_level1` (`pixel_embed_1` when `use_proprio=true`), and `erank/post_proj_level1` (`Z`).
 - Post-hoc inspection: `scripts/viz_depatch.py` extracts `last_patch_boxes` from saved checkpoints to plot patch-box overlays, spatial density heatmaps, and FourRoom Foveation Concentration Scores (auto-gated to FourRoom datasets, with disjoint nearest-entity partitioning and exact canonical-grid enrichment).
 - Full literature mapping: see [`docs/THEORETICAL_REFERENCES.md`](../docs/THEORETICAL_REFERENCES.md).

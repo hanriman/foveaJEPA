@@ -18,9 +18,10 @@ from hjepa_utils import (
     build_hjepa_param_groups,
     compute_effective_rank,
     create_world_model,
+    get_depatch_offset_lr_mult,
     hjepa_forward,
 )
-from models.depatch import DeformablePatchEmbed
+from models.depatch import DeformablePatchEmbed, _OffsetNet, _OffsetNetV2
 from models.encoders.hf_vit import create_hf_vit
 
 
@@ -30,9 +31,12 @@ def _make_sim_cfg(
     img_size: int = 224,
     patch_size: int = 14,
     patch_type: str = "depatch",
+    depatch_version: str = "v1",
     depatch_sample_k: int | None = None,
-    depatch_offset_lr_mult: float = 0.25,
+    depatch_offset_lr_mult: float | None = 0.25,
     depatch_reg_weight: float = 0.0,
+    depatch_scale_balance_weight: float | None = None,
+    predictor_action_noise_std: float = 0.0,
     idm_levels: list[int] | None = None,
     lambda_idm_l1: float = 10.0,
     idm_input_mode: str = "concat",
@@ -48,11 +52,13 @@ def _make_sim_cfg(
                     "type": "vit",
                     "scale": "tiny",
                     "patch_type": patch_type,
+                    "depatch_version": depatch_version,
                     "depatch_sample_k": depatch_sample_k,
                     "depatch_max_shift_patches": 1.5,
                     "depatch_max_scale": 2.0,
                     "depatch_offset_lr_mult": depatch_offset_lr_mult,
                     "depatch_reg_weight": depatch_reg_weight,
+                    "depatch_scale_balance_weight": depatch_scale_balance_weight,
                 },
                 "projector": {"type": "mlp", "output_dim": 256},
             },
@@ -66,11 +72,13 @@ def _make_sim_cfg(
             "type": "vit",
             "scale": "tiny",
             "patch_type": patch_type,
+            "depatch_version": depatch_version,
             "depatch_sample_k": depatch_sample_k,
             "depatch_max_shift_patches": 1.5,
             "depatch_max_scale": 2.0,
             "depatch_offset_lr_mult": depatch_offset_lr_mult,
             "depatch_reg_weight": depatch_reg_weight,
+            "depatch_scale_balance_weight": depatch_scale_balance_weight,
             "projector": {"type": "mlp"},
         }
 
@@ -96,6 +104,7 @@ def _make_sim_cfg(
                 "embed_dim": embed_dim,
                 "use_proprio": use_proprio,
                 "action_dim": action_dim,
+                "predictor_action_noise_std": predictor_action_noise_std,
                 **({"proprio_dim": 27, "proprio_emb_dim": 128} if use_proprio else {}),
             },
             "encoder": l1_encoder,
@@ -1276,3 +1285,424 @@ def test_select_device_auto_avoids_mps():
 
     assert probe_select_device("auto").type in ("cuda", "cpu")
     assert viz_select_device("auto").type in ("cuda", "cpu")
+
+
+@pytest.mark.parametrize("img_size,patch_size,expected_k", [(224, 14, 8), (64, 4, 4)])
+def test_depatch_v2_step0_exact_identity(img_size, patch_size, expected_k):
+    """DePatch v2 preserves exact Step-0 rigid-grid identity across 224/P=14 and 64/P=4."""
+    torch.manual_seed(0)
+    vit = create_hf_vit(
+        size="tiny",
+        patch_size=patch_size,
+        image_size=img_size,
+        use_mask_token=False,
+        patch_type="depatch",
+        depatch_version="v2",
+    )
+    depatch = vit.embeddings.patch_embeddings
+    assert isinstance(depatch, DeformablePatchEmbed)
+    assert isinstance(depatch.offset_net, _OffsetNetV2)
+    assert depatch.sample_k == expected_k
+    assert depatch.anti_alias_mode == "smoothstep"
+    assert depatch.normalize_geom_feat is True
+    assert depatch.scale_balance_weight == pytest.approx(0.01)
+
+    x = torch.randn(2, 3, img_size, img_size)
+    _ = vit(x, interpolate_pos_encoding=True)
+    boxes = depatch.last_patch_boxes
+    assert boxes is not None
+    assert torch.allclose(boxes[..., 0], depatch.base_cx.expand_as(boxes[..., 0]), atol=1e-6)
+    assert torch.allclose(boxes[..., 1], depatch.base_cy.expand_as(boxes[..., 1]), atol=1e-6)
+    assert torch.allclose(boxes[..., 2], torch.full_like(boxes[..., 2], depatch.hw_0), atol=1e-6)
+    assert torch.allclose(boxes[..., 3], torch.full_like(boxes[..., 3], depatch.hh_0), atol=1e-6)
+    assert depatch.last_metrics["mean_abs_shift"].item() == pytest.approx(0.0, abs=1e-6)
+    assert depatch.last_metrics["mean_scale"].item() == pytest.approx(1.0, abs=1e-6)
+    assert depatch.last_metrics["zoom_in_frac"].item() == pytest.approx(0.0, abs=1e-6)
+    assert depatch.last_metrics["zoom_out_frac"].item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_depatch_v2_kink_free_symmetric_scale_gradient():
+    """On P=14, K=8 (base stride 1.75), smoothstep alpha is strictly zero around s=1.0."""
+    dp_smooth = DeformablePatchEmbed(
+        image_size=224,
+        patch_size=14,
+        offset_arch="v2",
+        anti_alias=True,
+        anti_alias_mode="smoothstep",
+        scale_balance_weight=0.0,
+    )
+    dp_no_aa = DeformablePatchEmbed(
+        image_size=224,
+        patch_size=14,
+        offset_arch="v2",
+        anti_alias=False,
+        scale_balance_weight=0.0,
+    )
+    assert dp_smooth.sample_k == 8
+
+    # High-frequency checkerboard edge input so any mipmap avg_pool2d blending is immediately visible
+    torch.manual_seed(1)
+    x = torch.randn(1, 3, 224, 224)
+    n = dp_smooth.num_patches
+    cx = dp_smooth.base_cx.clone()
+    cy = dp_smooth.base_cy.clone()
+
+    for s_val in (0.99, 1.0, 1.01, 1.14):
+        s = torch.full((1, n), s_val)
+        p_aa = dp_smooth._sample_patches(x, cx, cy, s, s, torch.float32)
+        p_raw = dp_no_aa._sample_patches(x, cx, cy, s, s, torch.float32)
+        assert torch.allclose(p_aa, p_raw, atol=1e-6), f"Unexpected AA activation at s={s_val}"
+
+    # Verify smoothstep engages smoothly above eff_stride > 2.0 (s > 1.143)
+    s_hi = torch.full((1, n), 1.6)
+    p_hi_aa = dp_smooth._sample_patches(x, cx, cy, s_hi, s_hi, torch.float32)
+    p_hi_raw = dp_no_aa._sample_patches(x, cx, cy, s_hi, s_hi, torch.float32)
+    assert (p_hi_aa - p_hi_raw).abs().max() > 1e-2
+
+    # Verify clean finite scale gradients both below and above s=1.0
+    for s_val in (0.8, 1.5):
+        s = torch.full((1, n), s_val, requires_grad=True)
+        out = dp_smooth._sample_patches(x, cx, cy, s, s, torch.float32)
+        out.square().mean().backward()
+        assert s.grad is not None and torch.isfinite(s.grad).all()
+        assert s.grad.abs().sum() > 0
+
+
+def test_depatch_v2_scale_balance_loss_foveation_invariance():
+    """Scale balance loss penalizes uniform zoom-out while staying 0 for balanced foveation."""
+    dp = DeformablePatchEmbed(
+        image_size=64,
+        patch_size=4,
+        offset_arch="v2",
+        scale_balance_weight=0.01,
+    )
+    x = torch.randn(2, 3, 64, 64)
+
+    # 1. Uniform zoom-out -> scale_balance_loss > 0
+    with torch.no_grad():
+        dp.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 0.4, 0.4]))
+    _ = dp(x)
+    sb_uniform = dp.pop_scale_balance_loss()
+    assert sb_uniform is not None and sb_uniform.item() > 0.02
+    assert dp.last_metrics["zoom_out_frac"].item() > 0.99
+
+    # 2. Balanced foveation (half zoom-in, half zoom-out with zero mean log_s) -> ~0
+    with torch.no_grad():
+        dp.offset_net.head.bias.zero_()
+    gh, gw = dp.grid_size
+    n = dp.num_patches
+    half = n // 2
+    with torch.no_grad():
+        dp.offset_net.coord_grid.zero_()
+    # Inject exact antisymmetric raw offsets via temporary hook on head
+    handle = dp.offset_net.head.register_forward_hook(
+        lambda _mod, _inp, out: out
+        + torch.cat(
+            [
+                out.new_zeros(out.size(0), 2, gh, gw),
+                torch.cat(
+                    [
+                        out.new_full((out.size(0), 2, gh // 2, gw), -0.6),
+                        out.new_full((out.size(0), 2, gh - gh // 2, gw), 0.6),
+                    ],
+                    dim=2,
+                ),
+            ],
+            dim=1,
+        )
+    )
+    try:
+        _ = dp(x)
+    finally:
+        handle.remove()
+    sb_balanced = dp.pop_scale_balance_loss()
+    assert sb_balanced is not None and sb_balanced.item() < 1e-6
+    assert dp.last_metrics["zoom_in_frac"].item() == pytest.approx(half / float(n), abs=1e-3)
+    assert dp.last_metrics["zoom_out_frac"].item() == pytest.approx(1.0 - half / float(n), abs=1e-3)
+
+    # 3. Wired into hjepa_forward with non-zero gradients into offset_net
+    cfg = _make_sim_cfg(
+        num_levels=1,
+        img_size=64,
+        patch_size=4,
+        patch_type="depatch",
+        depatch_version="v2",
+        depatch_offset_lr_mult=None,
+        depatch_scale_balance_weight=0.05,
+        idm_levels=[],
+        lambda_idm_l1=0.0,
+    )
+    assert get_depatch_offset_lr_mult(cfg) == pytest.approx(1.0)
+    wm, losses = create_world_model(cfg)
+    dp_wm = _find_depatch_module(wm.get_level(1))
+    with torch.no_grad():
+        dp_wm.offset_net.head.bias.copy_(torch.tensor([0.0, 0.0, 0.3, 0.3]))
+
+    class _Wrap(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = wm
+            for k, v in losses.items():
+                setattr(self, k, v)
+
+        def log_dict(self, *args, **kwargs):
+            pass
+
+    batch = {"pixels_level1": torch.randn(2, 4, 3, 64, 64), "action_level1": torch.randn(2, 4, 10)}
+    out = hjepa_forward(_Wrap(), batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert "depatch_scale_balance_loss_level1" in out
+    out["loss"].backward()
+    assert dp_wm.offset_net.head.bias.grad is not None
+    assert dp_wm.offset_net.head.bias.grad.abs().sum() > 0
+
+
+def test_depatch_v2_normalized_geom_feat_and_global_shift_grad():
+    """geom_feat is bounded in [-1, 1] and global MHSA propagates distant object signals."""
+    dp_v1 = DeformablePatchEmbed(
+        image_size=224,
+        patch_size=14,
+        offset_arch="v1",
+        normalize_geom_feat=False,
+    )
+    dp_v2 = DeformablePatchEmbed(
+        image_size=224,
+        patch_size=14,
+        offset_arch="v2",
+        normalize_geom_feat=True,
+    )
+
+    captured_geom: list[torch.Tensor] = []
+    h_geom = dp_v2.geom_pos_mlp[0].register_forward_hook(
+        lambda _m, inp, _o: captured_geom.append(inp[0].detach())
+    )
+    with torch.no_grad():
+        dp_v2.offset_net.head.bias.copy_(torch.tensor([10.0, -10.0, 10.0, -10.0]))
+    try:
+        _ = dp_v2(torch.randn(1, 3, 224, 224))
+    finally:
+        h_geom.remove()
+    assert captured_geom and captured_geom[0].min() >= -1.0 - 1e-6 and captured_geom[0].max() <= 1.0 + 1e-6
+    assert abs(captured_geom[0][..., 0].max().item() - captured_geom[0][..., 2].max().item()) < 0.1
+
+    # Global context + CoordConv proof: moving an interior off-RF object from grid (2, 2)
+    # to (2, 8) preserves GroupNorm histogram stats & zero-padding boundary counts and stays
+    # outside bottom-right cell [15, 15]'s 5x5 RF, so v1 is completely blind to position
+    # while v2 detects the shift via CoordConv + grid MHSA.
+    torch.manual_seed(3)
+    torch.nn.init.normal_(dp_v1.offset_net.head.weight, std=0.05)
+    torch.nn.init.normal_(dp_v2.offset_net.head.weight, std=0.05)
+
+    x_a = torch.zeros(1, 3, 224, 224)
+    x_a[:, :, 28:42, 28:42] = 2.0
+    x_b = torch.zeros(1, 3, 224, 224)
+    x_b[:, :, 28:42, 112:126] = 2.0
+    with torch.no_grad():
+        diff_v1 = (dp_v1.offset_net(x_a)[0, :, -1, -1] - dp_v1.offset_net(x_b)[0, :, -1, -1]).abs().max().item()
+        diff_v2 = (dp_v2.offset_net(x_a)[0, :, -1, -1] - dp_v2.offset_net(x_b)[0, :, -1, -1]).abs().max().item()
+    assert diff_v1 < 2e-4
+    assert diff_v2 > 4.0 * max(diff_v1, 1e-6)
+
+    x2 = x_a.clone().requires_grad_(True)
+    dp_v2.offset_net(x2)[0, 0, -1, -1].backward()
+    assert x2.grad[:, :, 28:42, 28:42].abs().sum().item() > 0.0
+
+
+def _v2_depatch_ddp_worker(rank: int, world_size: int, port: int, out_dir: str) -> None:
+    from datetime import timedelta
+    import warnings
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    _set_loopback_gloo_ifname()
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(42 + rank)
+        cfg = _make_sim_cfg(
+            num_levels=2,
+            img_size=64,
+            patch_size=4,
+            patch_type="depatch",
+            depatch_version="v2",
+            depatch_offset_lr_mult=None,
+            depatch_scale_balance_weight=0.01,
+            predictor_action_noise_std=0.05,
+            idm_levels=[1],
+            lambda_idm_l1=1.0,
+        )
+        cfg.level1.encoder.use_mask_token = False
+        cfg.level1.encoder.depatch_checkpoint_grid_sample = False
+
+        class _DDPWrap(torch.nn.Module):
+            def __init__(self, model, losses):
+                super().__init__()
+                self.model = model
+                for k, v in losses.items():
+                    setattr(self, k, v)
+
+            def log_dict(self, *args, **kwargs):
+                pass
+
+            def forward(self, batch):
+                return hjepa_forward(self, batch, "fit", cfg, normalize_batch=lambda b: None)
+
+        wm, losses = create_world_model(cfg)
+        groups = build_hjepa_param_groups(wm, cfg)
+        off_grp = next(g for g in groups if g["name"] == "level1_depatch_offset")
+        assert off_grp["lr"] == pytest.approx(float(cfg.level1.lr) * 1.0)
+        ddp = DDP(_DDPWrap(wm, losses), find_unused_parameters=False, broadcast_buffers=True)
+        opt = torch.optim.AdamW(groups)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for _ in range(2):
+                batch = {
+                    "pixels_level1": torch.randn(2, 7, 3, 64, 64),
+                    "action_level1": torch.randn(2, 7, 10),
+                }
+                opt.zero_grad()
+                out = ddp(batch)
+                out["loss"].backward()
+                opt.step()
+            autograd_warns = [
+                str(w.message) for w in caught if "c10d::allreduce_" in str(w.message)
+            ]
+
+        dp = _find_depatch_module(wm.get_level(1))
+        assert dp is not None and isinstance(dp.offset_net, _OffsetNetV2)
+        qkv_grad = float(dp.offset_net.global_ctx.qkv.weight.grad.abs().sum().item())
+        torch.save(
+            {
+                "rank": rank,
+                "loss": float(out["loss"].item()),
+                "warns": autograd_warns,
+                "qkv_grad": qkv_grad,
+            },
+            Path(out_dir) / f"v2_rank{rank}.pt",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_depatch_v2_ddp_zero_unused_params(tmp_path):
+    """Verify 2-rank DDP with find_unused_parameters=False runs DePatch v2 + scale balance + noise cleanly."""
+    import torch.multiprocessing as mp
+
+    port = _find_free_port()
+    mp.spawn(_v2_depatch_ddp_worker, args=(2, port, str(tmp_path)), nprocs=2, join=True)
+    for r in range(2):
+        res = torch.load(tmp_path / f"v2_rank{r}.pt", map_location="cpu", weights_only=False)
+        assert not res["warns"], f"Rank {res['rank']} emitted c10d::allreduce_ warning: {res['warns']}"
+        assert res["loss"] == res["loss"] and res["loss"] >= 0.0
+        assert res["qkv_grad"] > 0.0
+
+
+def test_depatch_v1_checkpoint_backwards_compat():
+    """Simulate a legacy pickled v1 DeformablePatchEmbed missing new v2 attributes."""
+    dp = DeformablePatchEmbed(image_size=64, patch_size=4, offset_arch="v1")
+    for legacy_missing in (
+        "offset_arch",
+        "anti_alias_mode",
+        "normalize_geom_feat",
+        "scale_balance_weight",
+        "_last_scale_balance_loss",
+    ):
+        if hasattr(dp, legacy_missing):
+            delattr(dp, legacy_missing)
+    x = torch.randn(2, 3, 64, 64)
+    out = dp(x)
+    assert out.shape == (2, dp.num_patches, dp.embed_dim)
+    assert dp.pop_scale_balance_loss() is None
+    assert dp.pop_reg_loss() is None
+    out.square().mean().backward()
+    assert dp.offset_net.head.weight.grad is not None
+
+
+def test_gradient_solver_layernorm_manifold_projection():
+    """Verify action_manifold_proj='layernorm' keeps level>1 GD actions on the LayerNorm sphere."""
+    import gymnasium as gym
+    from types import SimpleNamespace
+    from stable_worldmodel.solver.gd import GradientSolver
+
+    ln = torch.nn.LayerNorm(4, elementwise_affine=True, eps=1e-6)
+    with torch.no_grad():
+        ln.weight.copy_(torch.tensor([1.5, 0.8, 1.2, 0.5]))
+        ln.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
+    q_samples = ln(torch.randn(64, 4))
+
+    class _MockL2Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.level = 2
+
+        def get_latent_action_queue(self):
+            return q_samples
+
+        def get_action_manifold_norm(self):
+            return ln
+
+        def rollout(self, info_dict, action_candidates):
+            out = dict(info_dict)
+            out["predicted_embed_0"] = action_candidates
+            return out
+
+        def get_cost(self, info_dict, action_candidates):
+            del info_dict
+            # Pull toward an off-manifold corner [5, 5, 5, 5] so unconstrained GD tries to leave sphere
+            target = action_candidates.new_full((1, 1, 1, 4), 5.0)
+            return ((action_candidates - target) ** 2).sum(dim=(-2, -1))
+
+    plan_cfg = SimpleNamespace(
+        horizon=3,
+        receding_horizon=1,
+        action_block=1,
+        action_dim=4,
+        cost_last_n=1,
+        intermediate_cost_weight=1.0,
+    )
+    act_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=float)
+
+    solver_ln = GradientSolver(
+        model=_MockL2Model(),
+        n_steps=10,
+        min_its=10,
+        num_samples=8,
+        action_noise=0.1,
+        action_manifold_proj="layernorm",
+        device="cpu",
+        seed=42,
+        optimizer_cls=torch.optim.AdamW,
+        optimizer_kwargs={"lr": 0.5},
+    )
+    solver_ln.configure(action_space=act_space, n_envs=2, config=plan_cfg, level=2)
+    dummy_info = {"embed_0": torch.zeros(2, 1, 4), "goal_embed_0": torch.zeros(2, 1, 4)}
+    res_ln = solver_ln.solve(info_dict=dummy_info, planning_horizon=3)
+    act_ln = res_ln["actions"]  # [2, 3, 4]
+    with torch.no_grad():
+        # Verify idempotent retraction onto the LayerNorm affine ellipsoid {w*u + b : mean(u)=0, var(u)=1}
+        u_proj = (act_ln - ln.bias) / ln.weight
+        assert torch.allclose(act_ln, ln(u_proj), atol=1e-5)
+
+    # Default None preserves legacy box clamping behavior
+    solver_box = GradientSolver(
+        model=_MockL2Model(),
+        n_steps=10,
+        min_its=10,
+        num_samples=8,
+        action_noise=0.0,
+        action_manifold_proj=None,
+        device="cpu",
+        seed=42,
+        optimizer_cls=torch.optim.AdamW,
+        optimizer_kwargs={"lr": 0.5},
+    )
+    solver_box.configure(action_space=act_space, n_envs=2, config=plan_cfg, level=2)
+    res_box = solver_box.solve(info_dict=dummy_info, planning_horizon=3)
+    act_box = res_box["actions"]
+    u_box = (act_box - ln.bias) / ln.weight
+    assert not torch.allclose(act_box, ln(u_box), atol=1e-3)

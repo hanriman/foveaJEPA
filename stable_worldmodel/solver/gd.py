@@ -34,6 +34,7 @@ class GradientSolver(torch.nn.Module):
         early_stop_patience: Consecutive non-improving steps before stopping.
         early_stop_rel_delta: Minimum relative improvement required to reset patience.
         action_clip_sigma: Clip actions to prior mean ± sigma·std each step; None uses queue quantiles.
+        action_manifold_proj: Optional post-step manifold projection ('layernorm' for level > 1).
         device: Device for tensor computations.
         seed: Random seed for reproducibility.
         optimizer_cls: PyTorch optimizer class to use.
@@ -52,6 +53,7 @@ class GradientSolver(torch.nn.Module):
         early_stop_patience: int = 5,
         early_stop_rel_delta: float = 1e-2,
         action_clip_sigma: float | None = None,
+        action_manifold_proj: str | None = None,
         device: str | torch.device = 'cpu',
         seed: int = 1234,
         optimizer_cls: type[torch.optim.Optimizer] = torch.optim.SGD,
@@ -68,6 +70,13 @@ class GradientSolver(torch.nn.Module):
         self.early_stop_patience = max(0, int(early_stop_patience))
         self.early_stop_rel_delta = max(0.0, float(early_stop_rel_delta))
         self.action_clip_sigma = action_clip_sigma
+        if action_manifold_proj is not None:
+            action_manifold_proj = str(action_manifold_proj).lower()
+            if action_manifold_proj not in ('layernorm',):
+                raise ValueError(
+                    f"Unsupported action_manifold_proj {action_manifold_proj!r}; expected None or 'layernorm'."
+                )
+        self.action_manifold_proj = action_manifold_proj
         self.device = device
         self.torch_gen = torch.Generator(device=device).manual_seed(seed)
 
@@ -301,7 +310,16 @@ class GradientSolver(torch.nn.Module):
 
         with torch.no_grad():
             self.init_action(init_action, planning_horizon=planning_horizon)
-        clip_bounds = self._get_action_clip_bounds()
+        use_ln_proj = (
+            self.action_manifold_proj == 'layernorm'
+            and getattr(self, 'level', 1) > 1
+        )
+        manifold_norm = (
+            getattr(self.model, 'get_action_manifold_norm', lambda: None)()
+            if use_ln_proj
+            else None
+        )
+        clip_bounds = None if use_ln_proj else self._get_action_clip_bounds()
 
         # Determine batch size (default to all envs if not specified which can cause memory issues)
         batch_size = (
@@ -376,7 +394,31 @@ class GradientSolver(torch.nn.Module):
                         * self.action_noise
                     )
 
-                if clip_bounds is not None:
+                if use_ln_proj:
+                    with torch.no_grad():
+                        if manifold_norm is not None:
+                            u = batch_init.data
+                            if getattr(manifold_norm, 'elementwise_affine', False):
+                                if getattr(manifold_norm, 'bias', None) is not None:
+                                    u = u - manifold_norm.bias
+                                if getattr(manifold_norm, 'weight', None) is not None:
+                                    w = manifold_norm.weight
+                                    w_safe = torch.where(
+                                        w.abs() < 1e-6,
+                                        w.new_full((), 1e-6),
+                                        w,
+                                    )
+                                    u = u / w_safe
+                            batch_init.data.copy_(manifold_norm(u))
+                        else:
+                            batch_init.data.copy_(
+                                torch.nn.functional.layer_norm(
+                                    batch_init.data,
+                                    (batch_init.shape[-1],),
+                                    eps=1e-6,
+                                )
+                            )
+                elif clip_bounds is not None:
                     lower, upper = clip_bounds
                     batch_init.data.clamp_(
                         min=lower.view(1, 1, 1, -1),

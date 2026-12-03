@@ -411,6 +411,10 @@ class LevelCostModel(nn.Module):
         """Forward latent-action queue access to the wrapped level model."""
         return self.model.get_latent_action_queue()
 
+    def get_action_manifold_norm(self) -> nn.Module | None:
+        """Return the action encoder's trailing LayerNorm module, if present."""
+        return getattr(getattr(self.model, "action_encoder", None), "final_ln", None)
+
     def get_cost(self, info_dict: dict, action_candidates: torch.Tensor) -> torch.Tensor:
         info_dict = self.rollout(info_dict, action_candidates)
 

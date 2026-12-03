@@ -222,6 +222,18 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         jepa = self.model.get_level(level)
         emb = output[f"embed_{level}"]
         act_emb = output[f"action_{level}"]
+        pred_act_noise_std = float(level_cfg.wm.get("predictor_action_noise_std", 0.0))
+        if (
+            stage == "fit"
+            and level == 1
+            and pred_act_noise_std > 0.0
+            and "action_level1" in output
+        ):
+            noisy_raw_action = (
+                output["action_level1"]
+                + pred_act_noise_std * torch.randn_like(output["action_level1"])
+            )
+            act_emb = jepa.action_embed(noisy_raw_action)
 
         nsteps = level_cfg.wm.get("nsteps", None)
         if nsteps is not None:
@@ -343,6 +355,18 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                     level_loss = (
                         weighted_reg if level_loss is None else level_loss + weighted_reg
                     )
+                sb_weight = float(getattr(depatch, "scale_balance_weight", 0.0))
+                sb_loss = (
+                    depatch.pop_scale_balance_loss()
+                    if hasattr(depatch, "pop_scale_balance_loss")
+                    else None
+                )
+                if sb_loss is not None and sb_weight > 0.0:
+                    output["depatch_scale_balance_loss_level1"] = sb_loss
+                    weighted_sb = sb_weight * sb_loss
+                    level_loss = (
+                        weighted_sb if level_loss is None else level_loss + weighted_sb
+                    )
 
         if level_loss is None:
             continue
@@ -384,6 +408,10 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         telemetry[f"{stage}/depatch/mean_scale"] = m["mean_scale"]
         telemetry[f"{stage}/depatch/min_scale"] = m["min_scale"]
         telemetry[f"{stage}/depatch/max_scale"] = m["max_scale"]
+        if "zoom_in_frac" in m:
+            telemetry[f"{stage}/depatch/zoom_in_frac"] = m["zoom_in_frac"]
+        if "zoom_out_frac" in m:
+            telemetry[f"{stage}/depatch/zoom_out_frac"] = m["zoom_out_frac"]
     if _should_compute_erank(self, stage):
         telemetry[f"{stage}/erank/post_proj_level1"] = compute_effective_rank(output["embed_1"])
         if cfg.level1.wm.get("use_proprio", False) and "pixel_embed_1" in output:
@@ -610,13 +638,20 @@ def create_world_model(cfg):
 
 def get_depatch_offset_lr_mult(cfg) -> float:
     level1_enc = cfg.level1.encoder
-    if "depatch_offset_lr_mult" in level1_enc:
-        return float(level1_enc.depatch_offset_lr_mult)
-    if "pixel_encoder" in level1_enc and "encoder" in level1_enc.pixel_encoder:
-        return float(
-            level1_enc.pixel_encoder.encoder.get("depatch_offset_lr_mult", 0.25)
-        )
-    return 0.25
+    enc_cfg = (
+        level1_enc.pixel_encoder.encoder
+        if ("pixel_encoder" in level1_enc and "encoder" in level1_enc.pixel_encoder)
+        else level1_enc
+    )
+    lr_mult = level1_enc.get("depatch_offset_lr_mult", None)
+    if lr_mult is None:
+        lr_mult = enc_cfg.get("depatch_offset_lr_mult", None)
+    if lr_mult is not None:
+        return float(lr_mult)
+    depatch_version = str(
+        level1_enc.get("depatch_version", enc_cfg.get("depatch_version", "v1"))
+    ).lower()
+    return 1.0 if depatch_version == "v2" else 0.25
 
 
 def build_hjepa_param_groups(model, cfg) -> list[dict]:
