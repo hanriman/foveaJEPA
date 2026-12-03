@@ -68,3 +68,36 @@ The `frechet/skill_mean` column in `eval.csv` stores the unscaled value; multipl
 
 This table covers the three models evaluated by `scripts/eval_droid.sh`; it does not include
 the no-IDM LeWM bar or the compute sweep in Figure 9(c).
+
+---
+
+## FoveaJEPA Empirical Results (`DePatch v1`, Seed 42)
+
+All runs below used Kaggle `T4 x2` DDP (`GLOBAL_BATCH_SIZE = 128`, exact paper epochs & 50-task eval), offline `probe_latents.py` on held-out validation episodes, and `viz_depatch.py`.
+
+### Push-T 5k (`Hanifanrn/pusht-5k`) — 6-Arm L1 & L2 Comparison
+
+| Arm | Level-1 `agent_xy` R² | Level-1 `block_xy` R² | Level-1 `block_ori` R² | L1 `H=15` Rollout NMSE | L2 `H=8` NMSE (GT / SHUF) | 50-Task Planning Eval |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `L1_conv` (`λ=0`) | `0.181` | `0.745` | `-0.328` | `1.412` | — | `0.0%` |
+| `L1_conv_idm` (`λ=1`) | `0.985` | `0.728` | `-0.608` | `1.574` | — | `4.0%` |
+| **`L1_depatch_idm` (`λ=1`, v1)** | **`0.995`** | **`0.920`** | **`+0.653`** | **`0.908`** | — | **`30.0%`** |
+| `L2_conv` (`λ=0`) | `0.565` | `0.650` | `-0.880` | `1.700` | `1.760 / 1.736` | `0.0%` (`eval_l2`) |
+| `L2_depatch` (`λ=0`, v1) | `0.422` | `0.803` | **`+0.781`** | `1.711` | `1.150 / 1.360` | `0.0%` (`eval_l2`) |
+| **`L2_depatch_idm` (`λ=1`, v1)** | `0.978` (`0.987` pre) | `0.866` (`0.913` pre) | `+0.637` (`0.724` pre) | `0.949` | **`0.947 / 1.428`** | `0.0%` (`eval_l2`; `0/10` local `eval_flat`) |
+
+Key findings on Push-T:
+- **Double dissociation (`DePatch` + `IDM`):** `Conv+IDM` recovers `agent_xy` (`0.985`) but fails on T-block pose (`block_ori = -0.608`, `4.0%`). `DePatch` alone captures `block_ori` (`+0.781`) via content-adaptive multi-scale overlap (`+1.03 R²` in zero-retraining component ablation), and pairing **`DePatch + IDM`** captures both simultaneously (`agent_xy=0.995`, `block_xy=0.920`, `block_ori=+0.653`) to jump `0% → 30.0%` at Level 1.
+- **Why L2 Push-T scored `0.0%`:** Under 9 joint epochs, `z2` drops `block_ori` (`0.603 → 0.079` on probing episodes) and `GradientSolver` box clamping lets 31.8% of planned `a2` coordinates escape into off-manifold corners (`nn_to_queue = 0.608` vs `0.038`; fixed cleanly by opt-in `action_manifold_proj="layernorm"` which brings `nn_to_queue` back to `0.076` locally), while joint L2 training degraded Level 1 rollout error by `+53–56%` (`0/10` local `eval_flat`).
+
+### FourRoom Distractors (`fourroom_tp35_d1`, L1 `horizon=23`)
+
+| Arm (10 epochs) | Ridge `xy` R² | Ridge `distractor0_xy` R² *(lower = less distracted)* | `H=20` Rollout NMSE | `xy` Spearman `ρ` (`Δt=15 / 75`) | 50-Task Planning Eval |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `conv` (`λ=0`) | `0.980` | `0.927` | `0.731` | `0.743 / 0.684` | **`46.0%`** (`23/50`) |
+| `depatch` (`λ=0`, v1) | `0.987` | `0.872` | `0.383` | `0.865 / 0.700` | `24.0%` (`12/50`) |
+| **`depatch_idm` (`λ=1`, v1)** | **`0.988`** | **`0.398`** (`-57%`) | **`0.256`** (`2.9×` better) | **`0.891 / 0.601`** | `20.0%` (`10/50`) |
+
+Key findings on FourRoom (the FourRoom paradox):
+- **`depatch_idm` beats `conv` on every representation and dynamics metric** (cutting blue-distractor leakage `0.927 → 0.398` and open-loop `H=20` rollout NMSE `0.731 → 0.256`), yet scores lower under long-horizon (`H=23`) flat GD because sharp teacher-forced dynamics form a narrow "inverted crater" cost basin (`‖∂C/∂a‖ = 16.1–17.5` at GT vs. `6.5–7.8` off-manifold). On short horizons (`cos_3step`), `depatch_idm` outperforms `conv` by `2.6–3.8×`.
+- Across all 5 trained `DePatch v1` checkpoints, `zoom_in_frac == 0.0%` (`scale` stayed strictly `>= 1.0`) due to the `eff_stride = 2.0` Step-0 mipmap kink and small `5×5` RF — directly motivating **`DePatch v2`** (`K = 8`, `C¹` smoothstep AA, `CoordConv + 2-head grid MHSA`, normalized `geom_pos_mlp`, `0.01` zero-mean log-scale budget) and opt-in `predictor_action_noise_std`.
