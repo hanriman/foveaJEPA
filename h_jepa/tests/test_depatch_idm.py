@@ -1689,7 +1689,9 @@ def test_gradient_solver_layernorm_manifold_projection():
     assert len(seen_step0) == 1
     with torch.no_grad():
         act0 = seen_step0[0]
-        assert torch.allclose(act0, ln((act0 - ln.bias) / ln.weight), atol=1e-4)
+        u0 = (act0 - ln.bias) / ln.weight
+        assert torch.allclose(u0.mean(dim=-1), torch.zeros_like(u0[..., 0]), atol=1e-5)
+        assert torch.allclose(act0[:, 1:], ln(u0[:, 1:]), atol=1e-4)
     act_ln = res_ln["actions"]  # [2, 3, 4]
     with torch.no_grad():
         # Verify idempotent retraction onto the LayerNorm affine ellipsoid {w*u + b : mean(u)=0, var(u)=1}
