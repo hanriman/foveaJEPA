@@ -117,6 +117,7 @@ level1:
         depatch_offset_lr_mult: null
         depatch_reg_weight: 0.0
         depatch_scale_balance_weight: null
+        depatch_fixed_scale: null
         depatch_anti_alias: true
         depatch_checkpoint_grid_sample: true
       projector:

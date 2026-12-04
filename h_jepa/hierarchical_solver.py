@@ -413,7 +413,14 @@ class LevelCostModel(nn.Module):
 
     def get_action_manifold_norm(self) -> nn.Module | None:
         """Return the action encoder's trailing LayerNorm module, if present."""
-        return getattr(getattr(self.model, "action_encoder", None), "final_ln", None)
+        act_enc = getattr(self.model, "action_encoder", None)
+        if act_enc is None:
+            return None
+        final_ln = getattr(act_enc, "final_ln", None)
+        if final_ln is not None:
+            return final_ln
+        net = getattr(act_enc, "net", None)
+        return getattr(net, "final_norm", None)
 
     def get_cost(self, info_dict: dict, action_candidates: torch.Tensor) -> torch.Tensor:
         info_dict = self.rollout(info_dict, action_candidates)

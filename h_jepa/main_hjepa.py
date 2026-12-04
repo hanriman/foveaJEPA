@@ -61,6 +61,17 @@ class GradClipModule(spt.Module):
     def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
         if not self._train_cfg.get("grad_clip_per_level", False):
             return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
+        if gradient_clip_val is None or float(gradient_clip_val) <= 0:
+            return
+        scaler = getattr(self.trainer, "scaler", None)
+        if scaler is None:
+            scaler = getattr(getattr(self.trainer, "precision_plugin", None), "scaler", None)
+        if scaler is not None:
+            try:
+                scaler.unscale_(optimizer)
+            except RuntimeError as exc:
+                if "already been called" not in str(exc):
+                    raise
         clip_grad_norm_per_level(optimizer, float(gradient_clip_val))
 
 
@@ -119,6 +130,8 @@ class DePatchGradNormCallback(pl.Callback):
             return
         total_sq = sum((g * g).sum() for g in grads)
         grad_norm = torch.sqrt(total_sq)
+        if not torch.isfinite(grad_norm):
+            return
         # DDP has already all-reduced p.grad across ranks before optimizer.step(),
         # so grad_norm is identical across ranks; skip redundant NCCL sync_dist.
         pl_module.log(

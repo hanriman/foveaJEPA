@@ -213,6 +213,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     output = self.model.encode_hierarchical(batch)
 
     total_loss = None
+    idm_target_stds: dict[str, torch.Tensor] = {}
     for level in range(1, int(cfg.num_levels) + 1):
         level_suffix = f"_level{level}"
         level_cfg = cfg[f"level{level}"]
@@ -342,6 +343,9 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                 idm_action = act_emb
             idm_loss = jepa.idm_loss_fn(idm_emb, idm_action)
             output[f"idm_loss{level_suffix}"] = idm_loss
+            idm_target_stds[f"{stage}/idm/target_std{level_suffix}"] = (
+                idm_action.detach().float().std()
+            )
             weighted_idm = idm_coeff * idm_loss
             level_loss = weighted_idm if level_loss is None else level_loss + weighted_idm
 
@@ -400,6 +404,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     output["loss"] = total_loss
 
     telemetry = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
+    telemetry.update(idm_target_stds)
     jepa_l1 = self.model.get_level(1)
     depatch_l1 = _find_depatch_module(jepa_l1)
     if depatch_l1 is not None and depatch_l1.last_metrics:

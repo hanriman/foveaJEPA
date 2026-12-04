@@ -34,8 +34,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import warnings
 from scipy.stats import pearsonr, spearmanr
-from sklearn.linear_model import RidgeCV
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import GroupKFold
 
 HJEPA_DIR = Path(__file__).resolve().parents[1]
 if str(HJEPA_DIR) not in sys.path:
@@ -191,8 +193,8 @@ def fit_episode_disjoint_ridge_probe(
     train_frac: float = 0.8,
     seed: int = 42,
     alphas: np.ndarray | None = None,
-) -> dict[str, float]:
-    """Fit closed-form RidgeCV on episode-disjoint 80/20 split; return R^2 and NMSE."""
+) -> dict[str, float | int | str]:
+    """Fit Ridge with episode-grouped CV on an episode-disjoint split; return R^2 and NMSE."""
     y = np.asarray(targets, dtype=np.float64)
     if y.ndim == 1:
         y = y[:, None]
@@ -203,16 +205,33 @@ def fit_episode_disjoint_ridge_probe(
     x, y, ep = x[valid], y[valid], ep[valid]
     unique_eps = np.unique(ep)
     if len(unique_eps) < 2 or len(x) < 10:
-        return {"r2": float("nan"), "nmse": float("nan"), "n_train": 0, "n_test": 0}
+        return {
+            "r2": float("nan"),
+            "nmse": float("nan"),
+            "n_train": 0,
+            "n_test": 0,
+            "n_train_episodes": 0,
+            "n_test_episodes": 0,
+            "cv_mode": "none",
+        }
 
     rng = np.random.default_rng(seed)
     perm = rng.permutation(unique_eps)
     n_train_eps = max(1, min(len(unique_eps) - 1, int(round(train_frac * len(unique_eps)))))
+    n_test_eps = int(len(unique_eps) - n_train_eps)
+    if n_test_eps < 10:
+        warnings.warn(
+            f"Only {n_test_eps} held-out test episodes available (recommended >= 10); "
+            "probe R^2/NMSE estimates may have high variance.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     train_eps = set(perm[:n_train_eps].tolist())
     tr_mask = np.isin(ep, list(train_eps))
     te_mask = ~tr_mask
 
-    x_tr, y_tr = x[tr_mask], y[tr_mask]
+    x_tr, y_tr, ep_tr = x[tr_mask], y[tr_mask], ep[tr_mask]
     x_te, y_te = x[te_mask], y[te_mask]
 
     # Standardize features and targets using train-split statistics only
@@ -228,7 +247,34 @@ def fit_episode_disjoint_ridge_probe(
 
     if alphas is None:
         alphas = np.logspace(-2, 4, 13)
-    reg = RidgeCV(alphas=alphas)
+
+    # Select regularization strength with episode-grouped K-fold CV to prevent
+    # temporally adjacent training frames from leaking across LOO folds.
+    n_splits = min(5, n_train_eps)
+    if n_splits >= 2:
+        gkf = GroupKFold(n_splits=n_splits)
+        folds = list(gkf.split(x_tr_n, y_tr_n, groups=ep_tr))
+        best_alpha = float(alphas[0])
+        best_mse = float("inf")
+        for alpha in alphas:
+            fold_mses = []
+            for fit_idx, val_idx in folds:
+                fold_reg = Ridge(alpha=float(alpha))
+                fold_reg.fit(x_tr_n[fit_idx], y_tr_n[fit_idx])
+                fold_pred = fold_reg.predict(x_tr_n[val_idx])
+                if fold_pred.ndim == 1:
+                    fold_pred = fold_pred[:, None]
+                fold_mses.append(float(np.mean((fold_pred - y_tr_n[val_idx]) ** 2)))
+            mean_mse = float(np.mean(fold_mses))
+            if mean_mse < best_mse:
+                best_mse = mean_mse
+                best_alpha = float(alpha)
+        cv_mode = f"GroupKFold-{n_splits}"
+    else:
+        best_alpha = 1.0
+        cv_mode = "fixed-alpha-1.0"
+
+    reg = Ridge(alpha=best_alpha)
     reg.fit(x_tr_n, y_tr_n)
     pred_n = reg.predict(x_te_n)
     if pred_n.ndim == 1:
@@ -238,15 +284,27 @@ def fit_episode_disjoint_ridge_probe(
     var_per_dim = np.var(y_te_n, axis=0)
     non_const = var_per_dim > 1e-8
     if not np.any(non_const):
-        return {"r2": float("nan"), "nmse": float("nan"), "n_train": int(len(x_tr)), "n_test": int(len(x_te))}
+        return {
+            "r2": float("nan"),
+            "nmse": float("nan"),
+            "alpha": float(best_alpha),
+            "n_train": int(len(x_tr)),
+            "n_test": int(len(x_te)),
+            "n_train_episodes": int(n_train_eps),
+            "n_test_episodes": int(n_test_eps),
+            "cv_mode": cv_mode,
+        }
     nmse = float(np.mean(mse_per_dim[non_const] / var_per_dim[non_const]))
     r2 = float(1.0 - nmse)
     return {
         "r2": r2,
         "nmse": nmse,
-        "alpha": float(reg.alpha_),
+        "alpha": float(best_alpha),
         "n_train": int(len(x_tr)),
         "n_test": int(len(x_te)),
+        "n_train_episodes": int(n_train_eps),
+        "n_test_episodes": int(n_test_eps),
+        "cv_mode": cv_mode,
     }
 
 
@@ -280,7 +338,7 @@ def evaluate_open_loop_rollout(
 
     valid_eps = np.flatnonzero(lengths >= span)
     if len(valid_eps) == 0:
-        return {"horizons": [], "mse": [], "nmse": [], "num_clips": 0}
+        return {"horizons": [], "mse": [], "nmse": [], "num_clips": 0, "history_size": int(history_size)}
 
     rng = np.random.default_rng(seed)
     chosen_clips = []
@@ -348,6 +406,7 @@ def evaluate_open_loop_rollout(
         "nmse": nmse_curve,
         "latent_mean_dim_var": latent_var,
         "num_clips": len(chosen_clips),
+        "history_size": int(history_size),
     }
 
 
@@ -482,6 +541,17 @@ def _plot_xray(all_metrics: dict, out_path: Path) -> None:
         ro = all_metrics[lbl].get("rollout", {})
         if ro.get("horizons"):
             ax.plot(ro["horizons"], ro["nmse"], marker="o", markersize=3, label=lbl)
+        ro_hs1 = all_metrics[lbl].get("rollout_plan_hs1", {})
+        if ro_hs1.get("horizons") and ro_hs1.get("history_size") != ro.get("history_size"):
+            ax.plot(
+                ro_hs1["horizons"],
+                ro_hs1["nmse"],
+                linestyle="--",
+                marker="x",
+                markersize=3,
+                alpha=0.8,
+                label=f"{lbl} (HS=1)",
+            )
     ax.set_xlabel("Open-Loop Horizon (steps × frameskip)")
     ax.set_ylabel("Variance-Normalized Rollout MSE (NMSE)")
     ax.set_title("2. Multi-Step Open-Loop Rollout Error")
@@ -587,6 +657,21 @@ def main() -> None:
                 device=device,
                 seed=args.seed,
             )
+            if args.history_size == 1:
+                rollout_plan_hs1 = rollout_res
+            else:
+                rollout_plan_hs1 = evaluate_open_loop_rollout(
+                    jepa,
+                    h5f,
+                    normalizer,
+                    frameskip=args.frameskip,
+                    history_size=1,
+                    max_horizon=args.max_horizon,
+                    num_clips=args.num_rollouts,
+                    batch_size=min(32, args.batch_size),
+                    device=device,
+                    seed=args.seed,
+                )
 
             pos_targets = {
                 k: v for k, v in targets.items()
@@ -606,6 +691,7 @@ def main() -> None:
                 "num_episodes": int(len(np.unique(ep_ids))),
                 "ridge_probes": ridge_results,
                 "rollout": rollout_res,
+                "rollout_plan_hs1": rollout_plan_hs1,
                 "goal_distance": goal_dist_res,
             }
 
@@ -625,6 +711,11 @@ def main() -> None:
                 picks = [h for h in (1, 5, 10, 15, 20) if h <= len(nmse)]
                 r_str = ", ".join(f"H{h}={nmse[h - 1]:.3f}" for h in picks)
                 print(f"  Rollout NMSE     : {r_str}")
+            if args.history_size != 1 and rollout_plan_hs1.get("nmse"):
+                nmse_hs1 = rollout_plan_hs1["nmse"]
+                picks_hs1 = [h for h in (1, 5, 10, 15, 20) if h <= len(nmse_hs1)]
+                r_hs1_str = ", ".join(f"H{h}={nmse_hs1[h - 1]:.3f}" for h in picks_hs1)
+                print(f"  Rollout HS=1 NMSE: {r_hs1_str}")
             gd_str = ", ".join(
                 f"{k}: rho={v['pooled'].get('spearman_rho', float('nan')):.3f}"
                 for k, v in goal_dist_res.items()

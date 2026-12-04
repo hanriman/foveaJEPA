@@ -64,6 +64,36 @@ class GradientSolver(torch.nn.Module):
         self.n_steps = n_steps
         self.min_its = max(0, int(min_its))
         self.batch_size = batch_size
+
+    @staticmethod
+    def _project_layernorm_manifold(
+        tensor: torch.Tensor,
+        manifold_norm: torch.nn.Module | None,
+    ) -> None:
+        """Retract `tensor` onto the action encoder's output LayerNorm sphere."""
+        with torch.no_grad():
+            if manifold_norm is not None:
+                u = tensor.data
+                if getattr(manifold_norm, 'elementwise_affine', False):
+                    if getattr(manifold_norm, 'bias', None) is not None:
+                        u = u - manifold_norm.bias
+                    if getattr(manifold_norm, 'weight', None) is not None:
+                        w = manifold_norm.weight
+                        # Preserve sign of near-zero weights so affine inversion never flips axes.
+                        sign = torch.where(
+                            w >= 0, w.new_ones(()), w.new_full((), -1.0)
+                        )
+                        w_safe = torch.where(w.abs() < 1e-6, sign * 1e-6, w)
+                        u = u / w_safe
+                tensor.data.copy_(manifold_norm(u))
+            else:
+                tensor.data.copy_(
+                    torch.nn.functional.layer_norm(
+                        tensor.data,
+                        (tensor.shape[-1],),
+                        eps=1e-6,
+                    )
+                )
         self.num_samples = num_samples
         self.var_scale = var_scale
         self.action_noise = action_noise
@@ -339,6 +369,8 @@ class GradientSolver(torch.nn.Module):
             batch_t0 = time.time()
 
             batch_init = self.init[start_idx:end_idx].clone().detach()
+            if use_ln_proj:
+                self._project_layernorm_manifold(batch_init, manifold_norm)
             batch_init.requires_grad = True
 
             # We initialize the optimizer class passed in __init__ with the kwargs
@@ -395,29 +427,7 @@ class GradientSolver(torch.nn.Module):
                     )
 
                 if use_ln_proj:
-                    with torch.no_grad():
-                        if manifold_norm is not None:
-                            u = batch_init.data
-                            if getattr(manifold_norm, 'elementwise_affine', False):
-                                if getattr(manifold_norm, 'bias', None) is not None:
-                                    u = u - manifold_norm.bias
-                                if getattr(manifold_norm, 'weight', None) is not None:
-                                    w = manifold_norm.weight
-                                    w_safe = torch.where(
-                                        w.abs() < 1e-6,
-                                        w.new_full((), 1e-6),
-                                        w,
-                                    )
-                                    u = u / w_safe
-                            batch_init.data.copy_(manifold_norm(u))
-                        else:
-                            batch_init.data.copy_(
-                                torch.nn.functional.layer_norm(
-                                    batch_init.data,
-                                    (batch_init.shape[-1],),
-                                    eps=1e-6,
-                                )
-                            )
+                    self._project_layernorm_manifold(batch_init, manifold_norm)
                 elif clip_bounds is not None:
                     lower, upper = clip_bounds
                     batch_init.data.clamp_(

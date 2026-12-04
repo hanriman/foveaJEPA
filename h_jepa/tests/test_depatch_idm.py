@@ -1706,3 +1706,243 @@ def test_gradient_solver_layernorm_manifold_projection():
     act_box = res_box["actions"]
     u_box = (act_box - ln.bias) / ln.weight
     assert not torch.allclose(act_box, ln(u_box), atol=1e-3)
+
+
+def test_probe_latents_group_kfold_and_test_episode_warning():
+    """Verify probe_latents uses episode-grouped CV and warns on <10 test episodes."""
+    import numpy as np
+    from scripts.probe_latents import fit_episode_disjoint_ridge_probe
+
+    rng = np.random.default_rng(7)
+    w_true = np.array([2.0, -1.5, 0.5, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    # 12 episodes -> 80/20 gives 10 train, 2 test episodes (<10 -> RuntimeWarning)
+    ep_small = np.repeat(np.arange(12), 10)
+    x_small = rng.normal(size=(len(ep_small), 6))
+    y_small = (x_small @ w_true)[:, None] + 0.05 * rng.normal(size=(len(ep_small), 1))
+    with pytest.warns(RuntimeWarning, match="held-out test episodes"):
+        res_small = fit_episode_disjoint_ridge_probe(x_small, y_small, ep_small, seed=42)
+    assert res_small["cv_mode"] == "GroupKFold-5"
+    assert res_small["n_train_episodes"] == 10
+    assert res_small["n_test_episodes"] == 2
+    assert res_small["r2"] > 0.9
+
+    # 50 episodes -> 40 train, 10 test episodes (>=10, no low-test-episode warning)
+    ep_large = np.repeat(np.arange(50), 8)
+    x_large = rng.normal(size=(len(ep_large), 6))
+    y_large = (x_large @ w_true)[:, None] + 0.05 * rng.normal(size=(len(ep_large), 1))
+    res_large = fit_episode_disjoint_ridge_probe(x_large, y_large, ep_large, seed=42)
+    assert res_large["cv_mode"] == "GroupKFold-5"
+    assert res_large["n_train_episodes"] == 40
+    assert res_large["n_test_episodes"] == 10
+    assert res_large["r2"] > 0.9
+
+
+def test_probe_latents_hs1_rollout_parity_with_jepa_rollout(tmp_path):
+    """Verify evaluate_open_loop_rollout(history_size=1) matches JEPA.rollout(history_size=1)."""
+    import h5py
+    import numpy as np
+    from scripts.probe_latents import _normalize_pixels, evaluate_open_loop_rollout
+
+    torch.manual_seed(0)
+    cfg = _make_sim_cfg(num_levels=1, img_size=56, patch_size=14, patch_type="conv", idm_levels=[])
+    world_model, _ = create_world_model(cfg)
+    jepa = world_model.get_level(1).eval()
+
+    rng = np.random.default_rng(123)
+    h5_path = tmp_path / "val.h5"
+    n_steps = 20
+    with h5py.File(h5_path, "w") as h5f:
+        h5f.create_dataset("pixels", data=rng.integers(0, 255, size=(n_steps, 56, 56, 3), dtype=np.uint8))
+        h5f.create_dataset("action", data=rng.normal(size=(n_steps, 2)).astype(np.float32))
+        h5f.create_dataset("ep_len", data=np.array([n_steps], dtype=np.int64))
+        h5f.create_dataset("ep_offset", data=np.array([0], dtype=np.int64))
+
+    frameskip = 5
+    horizon = 2
+    total_frames = 1 + horizon
+    span = total_frames * frameskip
+    with h5py.File(h5_path, "r") as h5f:
+        res = evaluate_open_loop_rollout(
+            jepa,
+            h5f,
+            normalizer=None,
+            frameskip=frameskip,
+            history_size=1,
+            max_horizon=horizon,
+            num_clips=1,
+            batch_size=1,
+            device=torch.device("cpu"),
+            seed=42,
+        )
+        assert res["history_size"] == 1
+        assert res["horizons"] == [1, 2]
+
+        clip_rng = np.random.default_rng(42)
+        ep = int(clip_rng.choice(np.array([0])))
+        st = int(clip_rng.integers(0, (n_steps - span) + 1))
+        g0 = int(ep * 0 + st)
+        frame_idxs = [g0 + k * frameskip for k in range(total_frames)]
+        pix_np = np.stack([h5f["pixels"][idx] for idx in frame_idxs], axis=0)
+        x = _normalize_pixels(pix_np, device=torch.device("cpu")).reshape(1, total_frames, 3, 56, 56)
+        act_slice = torch.from_numpy(
+            h5f["action"][g0 : g0 + span].astype(np.float32).reshape(1, total_frames, -1)
+        )
+        with torch.no_grad():
+            gt_emb = jepa.encoder.encode_info({"pixels": x}, key="pixels", allow_cls_token=True)["embed"]
+            gt_emb = gt_emb.reshape(1, total_frames, -1).float()
+            ro_out = jepa.rollout(
+                {"pixels": x[:, :1].unsqueeze(2)},
+                act_slice[:, :horizon].unsqueeze(1),
+                history_size=1,
+            )
+            preds = ro_out["predicted_embed_0"][0, 0, 1:]  # (2, D)
+            targets = gt_emb[0, 1:]  # (2, D)
+            expected_mse = ((preds - targets) ** 2).mean(dim=-1).tolist()
+
+    assert res["mse"] == pytest.approx(expected_mse, rel=1e-5, abs=1e-6)
+
+
+def test_grad_clip_module_fp16_unscale_and_none_guard():
+    """Verify GradClipModule unscales FP16 gradients before per-level clipping and handles None."""
+    from types import SimpleNamespace
+    from main_hjepa import GradClipModule
+
+    param = torch.nn.Parameter(torch.ones(4))
+    param.grad = torch.full((4,), 65536.0 * 0.25)  # Unscaled norm = 0.5 <= max_norm(1.0)
+    optimizer = torch.optim.SGD([{"params": [param], "name": "level1"}], lr=0.1)
+
+    unscale_calls = []
+
+    class _FakeScaler:
+        def unscale_(self, opt):
+            unscale_calls.append(opt)
+            for group in opt.param_groups:
+                for p in group["params"]:
+                    if p.grad is not None:
+                        p.grad.div_(65536.0)
+
+    module = GradClipModule.__new__(GradClipModule)
+    torch.nn.Module.__init__(module)
+    module._train_cfg = {"grad_clip_per_level": True}
+    module._trainer = SimpleNamespace(scaler=None, precision_plugin=SimpleNamespace(scaler=_FakeScaler()))
+
+    # gradient_clip_val=None must be a safe no-op
+    module.clip_gradients(optimizer, gradient_clip_val=None)
+    assert len(unscale_calls) == 0
+
+    # With max_norm=1.0, unscale_ runs first so real norm (0.5) is not scaled down by 65536x
+    module.clip_gradients(optimizer, gradient_clip_val=1.0)
+    assert len(unscale_calls) == 1
+    assert torch.allclose(param.grad, torch.full((4,), 0.25), atol=1e-6)
+
+
+def test_gradient_solver_step0_layernorm_retraction_and_seq_mlp_hook():
+    """Verify Step-0 GD retraction on LayerNorm manifold (incl. negative tiny weight) and SequenceMLPEncoder hook."""
+    import gymnasium as gym
+    from types import SimpleNamespace
+    from hierarchical_solver import LevelCostModel
+    from models.encoders.seq_encoder import SequenceMLPEncoder
+    from stable_worldmodel.solver.gd import GradientSolver
+
+    ln = torch.nn.LayerNorm(4, elementwise_affine=True, eps=1e-6)
+    with torch.no_grad():
+        ln.weight.copy_(torch.tensor([-1e-8, 0.8, 1.2, 0.5]))
+        ln.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
+    q_samples = ln(torch.randn(32, 4))
+
+    seen_step0 = []
+
+    class _MockL2Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.level = 2
+
+        def get_latent_action_queue(self):
+            return q_samples
+
+        def get_action_manifold_norm(self):
+            return ln
+
+        def get_cost(self, info_dict, action_candidates):
+            del info_dict
+            if not seen_step0:
+                seen_step0.append(action_candidates.detach().clone())
+            return (action_candidates ** 2).sum(dim=(-2, -1))
+
+    plan_cfg = SimpleNamespace(
+        horizon=2,
+        receding_horizon=1,
+        action_block=1,
+        action_dim=4,
+        cost_last_n=1,
+        intermediate_cost_weight=1.0,
+    )
+    act_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=float)
+    solver = GradientSolver(
+        model=_MockL2Model(),
+        n_steps=1,
+        min_its=1,
+        num_samples=4,
+        action_noise=0.5,
+        action_manifold_proj="layernorm",
+        device="cpu",
+        seed=42,
+        optimizer_cls=torch.optim.SGD,
+        optimizer_kwargs={"lr": 0.1},
+    )
+    solver.configure(action_space=act_space, n_envs=1, config=plan_cfg, level=2)
+    solver.solve(info_dict={"embed_0": torch.zeros(1, 1, 4), "goal_embed_0": torch.zeros(1, 1, 4)}, planning_horizon=2)
+
+    assert len(seen_step0) == 1
+    with torch.no_grad():
+        act0 = seen_step0[0]
+        sign = torch.where(ln.weight >= 0, ln.weight.new_ones(()), ln.weight.new_full((), -1.0))
+        w_safe = torch.where(ln.weight.abs() < 1e-6, sign * 1e-6, ln.weight)
+        u0 = (act0 - ln.bias) / w_safe
+        assert torch.allclose(act0, ln(u0), atol=1e-5)
+
+    # SequenceMLPEncoder trailing norm discovery via LevelCostModel
+    seq_mlp = SequenceMLPEncoder(input_dim=2, hidden_dim=8, output_dim=4, final_ln=True)
+    cost_model = LevelCostModel(model=SimpleNamespace(level=2, action_encoder=seq_mlp), upper_models=[])
+    assert cost_model.get_action_manifold_norm() is seq_mlp.net.final_norm
+
+
+def test_depatch_fixed_scale_static_overlap_control():
+    """Verify fixed_scale freezes offset_net, skips regularizers, and wires cleanly via create_hf_vit."""
+    dp = DeformablePatchEmbed(
+        image_size=56,
+        patch_size=14,
+        in_chans=3,
+        embed_dim=32,
+        fixed_scale=1.25,
+        reg_weight=0.5,
+        scale_balance_weight=0.5,
+    )
+    dp.train()
+    assert all(not p.requires_grad for p in dp.offset_net.parameters())
+
+    x = torch.randn(2, 3, 56, 56)
+    tokens = dp(x)
+    assert tokens.shape == (2, 16, 32)
+    assert dp.last_metrics["mean_abs_shift"].item() == pytest.approx(0.0, abs=1e-7)
+    assert dp.last_metrics["mean_scale"].item() == pytest.approx(1.25, abs=1e-6)
+    assert dp.last_metrics["min_scale"].item() == pytest.approx(1.25, abs=1e-6)
+    assert dp.last_metrics["max_scale"].item() == pytest.approx(1.25, abs=1e-6)
+    assert dp.pop_reg_loss() is None
+    assert dp.pop_scale_balance_loss() is None
+
+    tokens.square().mean().backward()
+    assert dp.projection.weight.grad is not None
+    assert all(p.grad is None for p in dp.offset_net.parameters())
+
+    vit = create_hf_vit(
+        size="tiny",
+        image_size=56,
+        patch_size=14,
+        patch_type="depatch",
+        depatch_version="v2",
+        depatch_fixed_scale=1.25,
+    )
+    assert vit.embeddings.patch_embeddings.fixed_scale == pytest.approx(1.25)
+

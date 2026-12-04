@@ -262,6 +262,7 @@ class DeformablePatchEmbed(nn.Module):
         anti_alias_mode: str = "log2",
         normalize_geom_feat: bool = False,
         scale_balance_weight: float = 0.0,
+        fixed_scale: float | None = None,
     ) -> None:
         super().__init__()
         img_h, img_w = _to_2tuple(image_size)
@@ -313,6 +314,11 @@ class DeformablePatchEmbed(nn.Module):
         self.anti_alias_mode = anti_alias_mode
         self.normalize_geom_feat = bool(normalize_geom_feat)
         self.scale_balance_weight = float(scale_balance_weight)
+        if fixed_scale is not None:
+            fixed_scale = float(fixed_scale)
+            if fixed_scale <= 0.0:
+                raise ValueError(f"fixed_scale must be > 0, got {fixed_scale}")
+        self.fixed_scale: float | None = fixed_scale
 
         # Canonical grid centers and half-widths in [-1, 1] (align_corners=False)
         cy_1d = torch.linspace(-1.0 + 1.0 / gh, 1.0 - 1.0 / gh, gh, dtype=torch.float32)
@@ -344,6 +350,10 @@ class DeformablePatchEmbed(nn.Module):
                 hidden_dim=int(offset_hidden_dim),
                 patch_size=self.patch_size,
             )
+
+        if self.fixed_scale is not None:
+            for p in self.offset_net.parameters():
+                p.requires_grad_(False)
 
         # Named `projection` to match HuggingFace ViTPatchEmbeddings.projection
         # (ViTModel.forward checks embeddings.patch_embeddings.projection.weight.dtype).
@@ -496,37 +506,51 @@ class DeformablePatchEmbed(nn.Module):
         device = pixel_values.device
         autocast_active = _is_autocast_active(device)
         out_dtype = _autocast_dtype(device, self.projection.weight.dtype)
-
-        x_off = pixel_values
-        if not autocast_active:
-            stem_dtype = self.offset_net.stem[0].weight.dtype
-            if x_off.dtype != stem_dtype:
-                x_off = x_off.to(dtype=stem_dtype)
-        raw_offsets = self.offset_net(x_off)
+        fixed_scale = getattr(self, "fixed_scale", None)
 
         gh, gw = self.grid_size
         max_shift_x = self.max_shift_patches * (2.0 / gw)
         max_shift_y = self.max_shift_patches * (2.0 / gh)
         log_max_scale = math.log(self.max_scale)
 
+        if fixed_scale is None:
+            x_off = pixel_values
+            if not autocast_active:
+                stem_dtype = self.offset_net.stem[0].weight.dtype
+                if x_off.dtype != stem_dtype:
+                    x_off = x_off.to(dtype=stem_dtype)
+            raw_offsets = self.offset_net(x_off)
+        else:
+            raw_offsets = None
+
         # CRITICAL (bf16/fp16 safety): build box coordinates in float32.
         with _disable_autocast(device):
-            raw = raw_offsets.float().flatten(2)  # [B, 4, N]
-            dx = max_shift_x * torch.tanh(raw[:, 0, :])
-            dy = max_shift_y * torch.tanh(raw[:, 1, :])
-            log_sx = log_max_scale * torch.tanh(raw[:, 2, :])
-            log_sy = log_max_scale * torch.tanh(raw[:, 3, :])
-            sx = torch.exp(log_sx)
-            sy = torch.exp(log_sy)
-
             base_cx = self.base_cx.float()
             base_cy = self.base_cy.float()
-            cx = (base_cx + dx).clamp(-1.0, 1.0)
-            cy = (base_cy + dy).clamp(-1.0, 1.0)
-            eff_dx = cx - base_cx
-            eff_dy = cy - base_cy
-            hw = self.hw_0 * sx
-            hh = self.hh_0 * sy
+            bsz = pixel_values.shape[0]
+            if fixed_scale is not None:
+                cx = base_cx.expand(bsz, -1)
+                cy = base_cy.expand(bsz, -1)
+                eff_dx = torch.zeros_like(cx)
+                eff_dy = torch.zeros_like(cy)
+                log_s = math.log(float(fixed_scale))
+                log_sx = torch.full_like(cx, log_s)
+                log_sy = torch.full_like(cy, log_s)
+                sx = torch.full_like(cx, float(fixed_scale))
+                sy = torch.full_like(cy, float(fixed_scale))
+            else:
+                raw = raw_offsets.float().flatten(2)  # [B, 4, N]
+                dx = max_shift_x * torch.tanh(raw[:, 0, :])
+                dy = max_shift_y * torch.tanh(raw[:, 1, :])
+                log_sx = log_max_scale * torch.tanh(raw[:, 2, :])
+                log_sy = log_max_scale * torch.tanh(raw[:, 3, :])
+                sx = torch.exp(log_sx)
+                sy = torch.exp(log_sy)
+
+                cx = (base_cx + dx).clamp(-1.0, 1.0)
+                cy = (base_cy + dy).clamp(-1.0, 1.0)
+                eff_dx = cx - base_cx
+                eff_dy = cy - base_cy
 
             if getattr(self, "normalize_geom_feat", False):
                 geom_feat = torch.stack(
@@ -542,7 +566,7 @@ class DeformablePatchEmbed(nn.Module):
                 geom_feat = torch.stack([eff_dx, eff_dy, log_sx, log_sy], dim=-1)  # [B, N, 4]
 
             with torch.no_grad():
-                self.last_patch_boxes = torch.stack([cx, cy, hw, hh], dim=-1).detach()
+                self.last_patch_boxes = torch.stack([cx, cy, hw := (self.hw_0 * sx), hh := (self.hh_0 * sy)], dim=-1).detach()
                 shift_patches = torch.hypot(eff_dx * (gw * 0.5), eff_dy * (gh * 0.5))
                 scale_geo = torch.sqrt(sx * sy)
                 self.last_metrics = {
@@ -554,7 +578,7 @@ class DeformablePatchEmbed(nn.Module):
                     "zoom_out_frac": (scale_geo > 1.01).float().mean().detach(),
                 }
 
-            if self.reg_weight > 0.0:
+            if fixed_scale is None and self.reg_weight > 0.0:
                 # Dimensionless bound-normalized penalty in [0, 1] per axis:
                 # grid-size invariant and balanced between shifts and log-scales.
                 norm_dx = dx / max(max_shift_x, 1e-6)
@@ -570,7 +594,7 @@ class DeformablePatchEmbed(nn.Module):
             else:
                 self._last_reg_loss = None
 
-            if getattr(self, "scale_balance_weight", 0.0) > 0.0:
+            if fixed_scale is None and getattr(self, "scale_balance_weight", 0.0) > 0.0:
                 self._last_scale_balance_loss = (
                     log_sx.mean(dim=1).square() + log_sy.mean(dim=1).square()
                 ).mean()

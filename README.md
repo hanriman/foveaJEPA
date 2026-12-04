@@ -198,6 +198,7 @@ All new flags default to safe no-ops in `h_jepa/config/train/base/{fourroom,push
 FoveaJEPA is built directly on [H-JEPA](https://github.com/kevinghst/H-JEPA), [LeWorldModel](https://github.com/lucas-maes/le-wm), [stable-worldmodel](https://github.com/galilai-group/stable-worldmodel), and deformable patching inspired by [Deformable Patch-based Transformer (DPT)](https://arxiv.org/abs/2107.14467).
 
 - Theoretical references & literature mapping: [docs/THEORETICAL_REFERENCES.md](docs/THEORETICAL_REFERENCES.md)
+- Codebase & experimental validity audit: [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md)
 - Empirical results (v1 & H-JEPA baselines): [docs/RESULTS.md](docs/RESULTS.md)
 - SLURM cluster guide: [docs/SLURM.md](docs/SLURM.md)
 - Model & planner internals: [h_jepa/ARCHITECTURE.md](h_jepa/ARCHITECTURE.md)

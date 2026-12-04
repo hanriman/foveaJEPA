@@ -43,6 +43,7 @@ def create_hf_vit(
     depatch_anti_alias_mode: str | None = None,
     depatch_normalize_geom_feat: bool | None = None,
     depatch_scale_balance_weight: float | None = None,
+    depatch_fixed_scale: float | None = None,
     **kwargs,
 ) -> nn.Module:
     """Build a HuggingFace ViT backbone with rigid Conv2d or DePatch patch stem.
@@ -125,6 +126,7 @@ def create_hf_vit(
             anti_alias_mode=anti_alias_mode,
             normalize_geom_feat=normalize_geom_feat,
             scale_balance_weight=scale_balance_weight,
+            fixed_scale=depatch_fixed_scale,
         )
 
     model.config.interpolate_pos_encoding = True

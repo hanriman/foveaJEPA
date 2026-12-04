@@ -73,6 +73,8 @@ the no-IDM LeWM bar or the compute sweep in Figure 9(c).
 
 ## FoveaJEPA Empirical Results (`DePatch v1`, Seed 42)
 
+> **Audit Notice:** See [docs/AUDIT_REPORT.md](AUDIT_REPORT.md) for critical caveats on the `DePatch v1` Seed-42 tables below (Push-T 5k under-training, missing multi-GPU `sync_batchnorm`, `probe_latents.py` LOO-CV / small-test-episode effects, and near-zero v1 spatial foveation).
+
 All runs below used Kaggle `T4 x2` DDP (`GLOBAL_BATCH_SIZE = 128`, exact paper epochs & 50-task eval), offline `probe_latents.py` on held-out validation episodes, and `viz_depatch.py`.
 
 ### Push-T 5k (`Hanifanrn/pusht-5k`) — 6-Arm L1 & L2 Comparison
