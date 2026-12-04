@@ -1847,7 +1847,7 @@ def test_gradient_solver_step0_layernorm_retraction_and_seq_mlp_hook():
 
     ln = torch.nn.LayerNorm(4, elementwise_affine=True, eps=1e-6)
     with torch.no_grad():
-        ln.weight.copy_(torch.tensor([-1e-8, 0.8, 1.2, 0.5]))
+        ln.weight.copy_(torch.tensor([-0.7, 0.8, 1.2, 0.5]))
         ln.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
     q_samples = ln(torch.randn(32, 4))
 
@@ -1863,6 +1863,11 @@ def test_gradient_solver_step0_layernorm_retraction_and_seq_mlp_hook():
 
         def get_action_manifold_norm(self):
             return ln
+
+        def rollout(self, info_dict, action_candidates):
+            out = dict(info_dict)
+            out["predicted_embed_0"] = action_candidates
+            return out
 
         def get_cost(self, info_dict, action_candidates):
             del info_dict
@@ -1897,13 +1902,21 @@ def test_gradient_solver_step0_layernorm_retraction_and_seq_mlp_hook():
     assert len(seen_step0) == 1
     with torch.no_grad():
         act0 = seen_step0[0]
-        sign = torch.where(ln.weight >= 0, ln.weight.new_ones(()), ln.weight.new_full((), -1.0))
-        w_safe = torch.where(ln.weight.abs() < 1e-6, sign * 1e-6, ln.weight)
-        u0 = (act0 - ln.bias) / w_safe
+        u0 = (act0 - ln.bias) / ln.weight
         assert torch.allclose(act0, ln(u0), atol=1e-5)
 
+    # Verify sign-preserving tiny-weight clamping directly on _project_layernorm_manifold
+    ln_tiny = torch.nn.LayerNorm(4, elementwise_affine=True, eps=1e-6)
+    with torch.no_grad():
+        ln_tiny.weight.copy_(torch.tensor([-1e-8, 0.8, 1.2, 0.5]))
+        ln_tiny.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
+    x_tiny = torch.tensor([[0.1 - 1e-8, -0.2, 0.05, 0.0]])
+    GradientSolver._project_layernorm_manifold(x_tiny, ln_tiny)
+    assert torch.isfinite(x_tiny).all()
+    assert (x_tiny[0, 0] - ln_tiny.bias[0]).item() < 0.0
+
     # SequenceMLPEncoder trailing norm discovery via LevelCostModel
-    seq_mlp = SequenceMLPEncoder(input_dim=2, hidden_dim=8, output_dim=4, final_ln=True)
+    seq_mlp = SequenceMLPEncoder(output_dim=4, hidden_dims=[8], input_dim=2, temporal_stride=2, final_ln=True)
     cost_model = LevelCostModel(model=SimpleNamespace(level=2, action_encoder=seq_mlp), upper_models=[])
     assert cost_model.get_action_manifold_norm() is seq_mlp.net.final_norm
 
