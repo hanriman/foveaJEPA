@@ -37,6 +37,25 @@ def _to_2tuple(value: int | tuple[int, int]) -> tuple[int, int]:
     return (v, v)
 
 
+def _grid_sample_border(x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Bilinear border-padded grid_sample with bit-exact CPU fallback on MPS."""
+    if x.device.type == "mps":
+        return F.grid_sample(
+            x.cpu(),
+            grid.cpu(),
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        ).to(device=x.device)
+    return F.grid_sample(
+        x,
+        grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=False,
+    )
+
+
 def _disable_autocast(device: torch.device):
     """Disable AMP autocast portably across CUDA, CPU, and MPS."""
     if device.type in ("cuda", "cpu"):
@@ -428,13 +447,7 @@ class DeformablePatchEmbed(nn.Module):
             grid = torch.stack([grid_x, grid_y], dim=-1)  # [B, N, K*K, 2]
 
             x_fp32 = pixel_values.float()
-            sampled = F.grid_sample(
-                x_fp32,
-                grid,
-                mode="bilinear",
-                padding_mode="border",
-                align_corners=False,
-            )  # [B, C, N, K*K]
+            sampled = _grid_sample_border(x_fp32, grid)  # [B, C, N, K*K]
 
             # Differentiable trilinear mipmap anti-aliasing (Williams, SIGGRAPH 1983):
             # A 2x2 bilinear kernel aliases whenever sampling stride exceeds 2 pixels
@@ -457,13 +470,7 @@ class DeformablePatchEmbed(nn.Module):
                 stride_y = (patch_h / float(self.sample_k)) * sy
                 eff_stride = torch.maximum(stride_x, stride_y)  # [B, N]
                 x_mip1 = F.avg_pool2d(x_fp32, kernel_size=2, stride=2)
-                sampled_mip1 = F.grid_sample(
-                    x_mip1,
-                    grid,
-                    mode="bilinear",
-                    padding_mode="border",
-                    align_corners=False,
-                )
+                sampled_mip1 = _grid_sample_border(x_mip1, grid)
                 aa_mode = getattr(self, "anti_alias_mode", "log2")
                 if aa_mode == "smoothstep":
                     # C^1 smoothstep blend across eff_stride in [2.0, 4.0]: zero value and

@@ -176,8 +176,21 @@ def _drop_levels_above_model(cfg, num_levels):
             del cfg.hierarchical_plan_config[key]
 
 
+def _resolve_eval_device(cfg: DictConfig) -> torch.device:
+    if _is_hierarchical_solver(cfg):
+        solvers = cfg.solver.get("solvers", {})
+        first_solver = next(iter(solvers.values()), None)
+        requested = first_solver.get("device", "cuda") if first_solver is not None else "cuda"
+    else:
+        requested = cfg.solver.get("device", "cuda")
+    device = torch.device(str(requested))
+    if device.type == "cuda" and not torch.cuda.is_available():
+        return torch.device("cpu")
+    return device
+
+
 def load_model(cfg: DictConfig, model=None):
-    """Load cfg.policy (or pick the cost module of an in-memory flat model) for planning on cuda."""
+    """Load cfg.policy (or pick the cost module of an in-memory flat model) onto the solver device."""
     if model is None:
         if _is_hierarchical_solver(cfg):
             ckpt_path = resolve_model_checkpoint_path(cfg.policy, cfg.get("cache_dir"))
@@ -185,7 +198,7 @@ def load_model(cfg: DictConfig, model=None):
         else:
             model = swm.policy.AutoCostModel(cfg.policy)
 
-        model = model.to("cuda")
+        model = model.to(_resolve_eval_device(cfg))
     elif not _is_hierarchical_solver(cfg):
         selected_model = next((m for m in model.modules() if hasattr(m, "get_cost")), None)
         if selected_model is None:
@@ -200,6 +213,13 @@ def load_model(cfg: DictConfig, model=None):
 
 
 def build_solver(cfg: DictConfig, model):
+    if not torch.cuda.is_available():
+        if _is_hierarchical_solver(cfg):
+            for solver_cfg in cfg.solver.solvers.values():
+                if str(solver_cfg.get("device", "")).startswith("cuda"):
+                    solver_cfg.device = "cpu"
+        elif str(cfg.solver.get("device", "")).startswith("cuda"):
+            cfg.solver.device = "cpu"
     if _is_hierarchical_solver(cfg):
         return build_hierarchical_solver(cfg, model)
     return hydra.utils.instantiate(cfg.solver, model=model)

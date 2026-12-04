@@ -45,7 +45,7 @@ uv pip install -e ".[train,env]" pytest
 export HJEPA_HOME=/path/to/data   # datasets and checkpoints live here
 ```
 
-Run the 41-test unit suite (shapes, `v1`/`v2` Step-0 identity, kink-free `K=8` + smoothstep anti-aliasing, `L_idm` gradients, `bf16` safety, param groups, `L=2` isolation, 2-rank DDP with `find_unused_parameters=False`, legacy `v1` unpickling, and `GradientSolver` LayerNorm manifold projection):
+Run the 45-test unit suite (shapes, `v1`/`v2` Step-0 identity, kink-free `K=8` + smoothstep anti-aliasing, `L_idm` gradients, `bf16` safety, param groups, `L=2` isolation, 2-rank DDP with `find_unused_parameters=False`, legacy `v1` unpickling, `fixed_scale` static-overlap control, `GroupKFold` probing, and `GradientSolver` LayerNorm manifold projection):
 
 ```bash
 pytest -v h_jepa/tests/test_depatch_idm.py
@@ -53,20 +53,20 @@ pytest -v h_jepa/tests/test_depatch_idm.py
 
 ---
 
-## 2) Kaggle Test Runs (Push-T, FourRoom, Visual AntMaze & OGBench Cube)
+## 2) Kaggle & Google Colab Runs (Push-T, FourRoom, Visual AntMaze & OGBench Cube)
 
-All 8 ready-to-run Kaggle notebooks live in [`notebooks/kaggle/`](notebooks/kaggle/README.md) and default to `DEPATCH_VERSION = "v2"`. Each notebook clones `https://github.com/hanriman/foveaJEPA.git`, installs dependencies via `uv`, downloads HDF5 datasets + 50-task eval trajectories, runs 2-GPU DDP training + sharded MPC planning eval + latent X-ray & foveation plots, and packages results into `/kaggle/working/*_results.zip`:
+All 8 ready-to-run Kaggle notebooks live in [`notebooks/kaggle/`](notebooks/kaggle/README.md) and 8 matching single-GPU Google Colab notebooks (L4 / A100 with automatic Google Drive persistence) live in [`notebooks/colab/`](notebooks/colab/README.md); all default to `DEPATCH_VERSION = "v2"`. Each notebook clones `https://github.com/hanriman/foveaJEPA.git`, installs dependencies via `uv`, downloads HDF5 datasets + 50-task eval trajectories, runs training + MPC planning eval + latent X-ray & foveation plots, and persists results:
 
-| Notebook | Dataset (HuggingFace) | Levels | Eval Planner |
-| :--- | :--- | :--- | :--- |
-| [`notebooks/kaggle/pusht_lewm_l1.ipynb`](notebooks/kaggle/pusht_lewm_l1.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=1` (2×2 arm selector) | `pusht_flat` |
-| [`notebooks/kaggle/pusht_hjepa_l2.ipynb`](notebooks/kaggle/pusht_hjepa_l2.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=2` (`depatch_idm` L1 / `conv`) | `pusht_l2` |
-| [`notebooks/kaggle/fourroom_lewm_l1.ipynb`](notebooks/kaggle/fourroom_lewm_l1.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=1` (2×2 arm selector) | `fourroom_flat` |
-| [`notebooks/kaggle/fourroom_hjepa_l2.ipynb`](notebooks/kaggle/fourroom_hjepa_l2.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=2` (`depatch_idm` L1 / `conv`) | `fourroom_l2` |
-| [`notebooks/kaggle/antmaze_lewm_l1.ipynb`](notebooks/kaggle/antmaze_lewm_l1.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `L=1` (2×2 arm selector) | `ant_flat` |
-| [`notebooks/kaggle/antmaze_hjepa_l2.ipynb`](notebooks/kaggle/antmaze_hjepa_l2.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `L=2` (`depatch_idm` L1 / `conv`) | `ant_l2` |
-| [`notebooks/kaggle/cube_lewm_l1.ipynb`](notebooks/kaggle/cube_lewm_l1.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) | `L=1` (2×2 arm selector) | `cube_flat` |
-| [`notebooks/kaggle/cube_hjepa_l2.ipynb`](notebooks/kaggle/cube_hjepa_l2.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) | `L=2` (`depatch_idm` L1 / `conv`) | `cube_l2` |
+| Kaggle Notebook | Colab Notebook | Dataset (HuggingFace) | Levels | Eval Planner |
+| :--- | :--- | :--- | :--- | :--- |
+| [`pusht_lewm_l1.ipynb`](notebooks/kaggle/pusht_lewm_l1.ipynb) | [`pusht_lewm_l1.ipynb`](notebooks/colab/pusht_lewm_l1.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=1` (2×2 arm selector) | `pusht_flat` |
+| [`pusht_hjepa_l2.ipynb`](notebooks/kaggle/pusht_hjepa_l2.ipynb) | [`pusht_hjepa_l2.ipynb`](notebooks/colab/pusht_hjepa_l2.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=2` (`depatch_idm` L1 / `conv`) | `pusht_l2` |
+| [`fourroom_lewm_l1.ipynb`](notebooks/kaggle/fourroom_lewm_l1.ipynb) | [`fourroom_lewm_l1.ipynb`](notebooks/colab/fourroom_lewm_l1.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=1` (2×2 arm selector) | `fourroom_flat` |
+| [`fourroom_hjepa_l2.ipynb`](notebooks/kaggle/fourroom_hjepa_l2.ipynb) | [`fourroom_hjepa_l2.ipynb`](notebooks/colab/fourroom_hjepa_l2.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=2` (`depatch_idm` L1 / `conv`) | `fourroom_l2` |
+| [`antmaze_lewm_l1.ipynb`](notebooks/kaggle/antmaze_lewm_l1.ipynb) | [`antmaze_lewm_l1.ipynb`](notebooks/colab/antmaze_lewm_l1.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `L=1` (2×2 arm selector) | `ant_flat` |
+| [`antmaze_hjepa_l2.ipynb`](notebooks/kaggle/antmaze_hjepa_l2.ipynb) | [`antmaze_hjepa_l2.ipynb`](notebooks/colab/antmaze_hjepa_l2.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `L=2` (`depatch_idm` L1 / `conv`) | `ant_l2` |
+| [`cube_lewm_l1.ipynb`](notebooks/kaggle/cube_lewm_l1.ipynb) | [`cube_lewm_l1.ipynb`](notebooks/colab/cube_lewm_l1.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) | `L=1` (2×2 arm selector) | `cube_flat` |
+| [`cube_hjepa_l2.ipynb`](notebooks/kaggle/cube_hjepa_l2.ipynb) | [`cube_hjepa_l2.ipynb`](notebooks/colab/cube_hjepa_l2.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) | `L=2` (`depatch_idm` L1 / `conv`) | `cube_l2` |
 
 To download datasets and evaluation trajectories locally:
 

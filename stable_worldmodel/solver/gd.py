@@ -151,7 +151,13 @@ class GradientSolver(torch.nn.Module):
 
         for k, v in info_dict.items():
             if torch.is_tensor(v):
-                v_batch = v[start_idx:end_idx].to(self.device)
+                v_batch = v[start_idx:end_idx]
+                if (
+                    torch.device(self.device).type == 'mps'
+                    and v_batch.dtype == torch.float64
+                ):
+                    v_batch = v_batch.float()
+                v_batch = v_batch.to(self.device)
                 v_batch = v_batch.unsqueeze(1).expand(
                     current_bs, num_samples, *v_batch.shape[1:]
                 )

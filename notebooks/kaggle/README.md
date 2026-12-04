@@ -1,6 +1,6 @@
 # Kaggle Notebooks for FoveaJEPA
 
-Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (`T4 x2` or `P100 16 GB`):
+Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (`T4 x2` or `P100 16 GB`). For single-GPU **Google Colab** (`L4` / `A100`) with automatic Google Drive persistence, see [`notebooks/colab/README.md`](../colab/README.md).
 
 | Notebook | Dataset (HuggingFace) | Model | Eval Planner | Default Arm |
 | :--- | :--- | :--- | :--- | :--- |
@@ -22,13 +22,13 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
 1. **Clones code from GitHub:** Pulls `https://github.com/hanriman/foveaJEPA.git` (`BRANCH = "main"`) into `/kaggle/working/foveaJEPA`.
 2. **Disk-safe storage:** Downloads HDF5 datasets into `/tmp/hjepa_data` (`HJEPA_HOME`) and symlinks `/tmp/hjepa_data/ckpts -> /kaggle/working/ckpts` so checkpoints, logs, and eval outputs persist without hitting `/kaggle/working`'s 20 GB limit (`SAVE_EVERY_N_EPOCHS = 2` keeps periodic ~60 MB checkpoints excluded from the zip; `RESUME_EVERY_N_STEPS = 0`).
 3. **2× T4 DDP & Auto GPU Precision:** Uses `bf16-mixed` on Ampere+ GPUs (`SM >= 8.0`) and `16-mixed` on Kaggle T4/P100. Defaults to `NUM_DEVICES = 2` (auto-clamped to available GPUs) and `GLOBAL_BATCH_SIZE = 128` (`64/GPU` on `T4 x2` via `torch.distributed.run`, clean `+trainer.strategy=ddp` with `use_mask_token=false`, `+ddp_timeout_sec=600`, `loader.prefetch_factor=2`, `depatch_checkpoint_grid_sample=false`, and `NCCL_P2P_DISABLE=1` / `NCCL_SHM_DISABLE=1` / `NCCL_IB_DISABLE=1`), keeping exact paper `SIGReg` batch-size scaling while avoiding Kaggle `/dev/shm` and PCIe P2P deadlocks.
-4. **Pipe-safe training & 2-GPU sharded evaluation:** Streams `main_hjepa.py` output to `train.log` (polling `spt/runs/**/summary.json` every 30s with `+trainer.enable_progress_bar=false`) and shards `eval.py` across up to `NUM_DEVICES` GPUs (`+eval.num_shards` / `+eval.shard_idx` streaming to `eval_shard*.log`, polling `chunks/tasks_*.json` every 10s, then aggregating canonical `metrics.yaml` + `planning_compute.json`) so verbose logs cannot block Kaggle's 64 KB Jupyter `stdout` pipe and evaluation runs ~2× faster on `T4 x2`.
+4. **Pipe-safe training (with target step & ETA) & 2-GPU sharded evaluation:** Streams `main_hjepa.py` output to `train.log` (polling `spt/runs/**/summary.json` every 30s with `+trainer.enable_progress_bar=false`, printing `ep/total`, `step/total_steps`, `%`, `left`, and `ETA`) and shards `eval.py` across up to `NUM_DEVICES` GPUs (`+eval.num_shards` / `+eval.shard_idx` streaming to `eval_shard*.log`, polling `chunks/tasks_*.json` every 10s, then aggregating canonical `metrics.yaml` + `planning_compute.json`) so verbose logs cannot block Kaggle's 64 KB Jupyter `stdout` pipe and evaluation runs ~2× faster on `T4 x2`.
 5. **1-line arm & DePatch version switching (Cell 1):**
    - `ARM = "conv"` — native Conv2d baseline (no IDM)
    - `ARM = "depatch"` — DePatch without IDM
    - `ARM = "conv_idm"` — matched Conv2d + IDM control (`LAMBDA_IDM_L1 = 1.0` default)
    - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM, `LAMBDA_IDM_L1 = 1.0` default)
-   - **DePatch v2 & IDM / landscape knobs:** `DEPATCH_VERSION = "v2"` (`_v2` checkpoint tag), `DEPATCH_OFFSET_LR_MULT = 1.0` (`0.25` for `v1`), `DEPATCH_SCALE_BALANCE_WEIGHT = 0.01`, `IDM_INPUT_MODE = "concat"`, `IDM_ACTION_AGG = "stack"` (use `"mean"` for noisy exploration), and opt-in `PREDICTOR_ACTION_NOISE_STD = 0.0` (e.g. `0.05` recommended on `fourroom_lewm_l1.ipynb` with `_an...` checkpoint tag so runs never collide).
+   - **DePatch v2, static-overlap & landscape knobs:** `DEPATCH_VERSION = "v2"` (`_v2` checkpoint tag), `DEPATCH_OFFSET_LR_MULT = None` (auto `1.0` for `v2`, `0.25` for `v1`), `DEPATCH_SCALE_BALANCE_WEIGHT = None` (auto `0.01` for `v2`, `0.0` for `v1`), `DEPATCH_FIXED_SCALE = None` (static-overlap control, e.g. `1.2` → `_fs1p2` tag), `SYNC_BATCHNORM = True`, `IDM_INPUT_MODE = "concat"`, `IDM_ACTION_AGG = "stack"` (use `"mean"` for noisy exploration), opt-in `PREDICTOR_ACTION_NOISE_STD = 0.0` (`_an...` tag), and on L2 notebooks `ACTION_MANIFOLD_PROJ = None` (or `"layernorm"`, passed via `+solver.solvers.level2.action_manifold_proj=`).
 6. **End-to-end outputs:** Runs `pytest` sanity gate → training → closed-loop planning eval (`eval.py`, auto-resuming `EVAL_OUT_DIR/chunks/` when `SKIP_TRAINING=True`) → `spt/runs/**/metrics.csv` telemetry curves + `viz_depatch.py` foveation overlays + `probe_latents.py` 3-in-1 offline latent x-ray (Ridge state probing `R²/NMSE`, `H=1..20` open-loop rollout error, and goal-distance Spearman `ρ`) → exports `/kaggle/working/<stem>_results.zip`.
 
 ## Paper-Exact Full-Run Defaults vs. Quick Smoke Tests
