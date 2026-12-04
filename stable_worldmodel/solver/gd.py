@@ -64,6 +64,33 @@ class GradientSolver(torch.nn.Module):
         self.n_steps = n_steps
         self.min_its = max(0, int(min_its))
         self.batch_size = batch_size
+        self.num_samples = num_samples
+        self.var_scale = var_scale
+        self.action_noise = action_noise
+        self.early_stop_patience = max(0, int(early_stop_patience))
+        self.early_stop_rel_delta = max(0.0, float(early_stop_rel_delta))
+        self.action_clip_sigma = action_clip_sigma
+        if action_manifold_proj is not None:
+            action_manifold_proj = str(action_manifold_proj).lower()
+            if action_manifold_proj not in ('layernorm',):
+                raise ValueError(
+                    f"Unsupported action_manifold_proj {action_manifold_proj!r}; expected None or 'layernorm'."
+                )
+        self.action_manifold_proj = action_manifold_proj
+        self.device = device
+        self.torch_gen = torch.Generator(device=device).manual_seed(seed)
+
+        self.optimizer_cls = optimizer_cls
+        self.optimizer_kwargs = (
+            optimizer_kwargs if optimizer_kwargs is not None else {'lr': 1.0}
+        )
+
+        self._n_envs = None
+        self._action_dim = None
+        self._config = None
+        # Per-solve compute metadata, appended on every solve() call; collected by
+        # the eval to compute planner FLOPs (see planning_eval.pop_solve_records).
+        self.solve_records = []
 
     @staticmethod
     def _project_layernorm_manifold(
@@ -94,33 +121,6 @@ class GradientSolver(torch.nn.Module):
                         eps=1e-6,
                     )
                 )
-        self.num_samples = num_samples
-        self.var_scale = var_scale
-        self.action_noise = action_noise
-        self.early_stop_patience = max(0, int(early_stop_patience))
-        self.early_stop_rel_delta = max(0.0, float(early_stop_rel_delta))
-        self.action_clip_sigma = action_clip_sigma
-        if action_manifold_proj is not None:
-            action_manifold_proj = str(action_manifold_proj).lower()
-            if action_manifold_proj not in ('layernorm',):
-                raise ValueError(
-                    f"Unsupported action_manifold_proj {action_manifold_proj!r}; expected None or 'layernorm'."
-                )
-        self.action_manifold_proj = action_manifold_proj
-        self.device = device
-        self.torch_gen = torch.Generator(device=device).manual_seed(seed)
-
-        self.optimizer_cls = optimizer_cls
-        self.optimizer_kwargs = (
-            optimizer_kwargs if optimizer_kwargs is not None else {'lr': 1.0}
-        )
-
-        self._n_envs = None
-        self._action_dim = None
-        self._config = None
-        # Per-solve compute metadata, appended on every solve() call; collected by
-        # the eval to compute planner FLOPs (see planning_eval.pop_solve_records).
-        self.solve_records = []
 
     def configure(
         self,

@@ -63,9 +63,15 @@ class GradClipModule(spt.Module):
             return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
         if gradient_clip_val is None or float(gradient_clip_val) <= 0:
             return
-        scaler = getattr(self.trainer, "scaler", None)
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None:
+            try:
+                trainer = getattr(self, "trainer", None)
+            except RuntimeError:
+                trainer = None
+        scaler = getattr(trainer, "scaler", None)
         if scaler is None:
-            scaler = getattr(getattr(self.trainer, "precision_plugin", None), "scaler", None)
+            scaler = getattr(getattr(trainer, "precision_plugin", None), "scaler", None)
         if scaler is not None:
             try:
                 scaler.unscale_(optimizer)
