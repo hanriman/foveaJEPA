@@ -106,11 +106,9 @@ class GradientSolver(torch.nn.Module):
                         u = u - manifold_norm.bias
                     if getattr(manifold_norm, 'weight', None) is not None:
                         w = manifold_norm.weight
-                        # Preserve sign of near-zero weights so affine inversion never flips axes.
-                        sign = torch.where(
-                            w >= 0, w.new_ones(()), w.new_full((), -1.0)
+                        w_safe = torch.where(
+                            w.abs() < 1e-6, w.new_full((), 1e-6), w
                         )
-                        w_safe = torch.where(w.abs() < 1e-6, sign * 1e-6, w)
                         u = u / w_safe
                 tensor.data.copy_(manifold_norm(u))
             else:

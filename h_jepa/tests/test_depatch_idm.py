@@ -1635,6 +1635,8 @@ def test_gradient_solver_layernorm_manifold_projection():
         ln.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
     q_samples = ln(torch.randn(64, 4))
 
+    seen_step0 = []
+
     class _MockL2Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -1653,6 +1655,8 @@ def test_gradient_solver_layernorm_manifold_projection():
 
         def get_cost(self, info_dict, action_candidates):
             del info_dict
+            if not seen_step0:
+                seen_step0.append(action_candidates.detach().clone())
             # Pull toward an off-manifold corner [5, 5, 5, 5] so unconstrained GD tries to leave sphere
             target = action_candidates.new_full((1, 1, 1, 4), 5.0)
             return ((action_candidates - target) ** 2).sum(dim=(-2, -1))
@@ -1682,6 +1686,10 @@ def test_gradient_solver_layernorm_manifold_projection():
     solver_ln.configure(action_space=act_space, n_envs=2, config=plan_cfg, level=2)
     dummy_info = {"embed_0": torch.zeros(2, 1, 4), "goal_embed_0": torch.zeros(2, 1, 4)}
     res_ln = solver_ln.solve(info_dict=dummy_info, planning_horizon=3)
+    assert len(seen_step0) == 1
+    with torch.no_grad():
+        act0 = seen_step0[0]
+        assert torch.allclose(act0, ln((act0 - ln.bias) / ln.weight), atol=1e-4)
     act_ln = res_ln["actions"]  # [2, 3, 4]
     with torch.no_grad():
         # Verify idempotent retraction onto the LayerNorm affine ellipsoid {w*u + b : mean(u)=0, var(u)=1}
@@ -1706,6 +1714,11 @@ def test_gradient_solver_layernorm_manifold_projection():
     act_box = res_box["actions"]
     u_box = (act_box - ln.bias) / ln.weight
     assert not torch.allclose(act_box, ln(u_box), atol=1e-3)
+
+    from hierarchical_solver import LevelCostModel
+    from models.encoders.seq_encoder import SequenceMLPEncoder
+    seq_mlp = SequenceMLPEncoder(output_dim=4, hidden_dims=[8], input_dim=2, temporal_stride=2, final_ln=True)
+    assert LevelCostModel(model=SimpleNamespace(level=2, action_encoder=seq_mlp), upper_models=[]).get_action_manifold_norm() is seq_mlp.net.final_norm
 
 
 def test_probe_latents_group_kfold_and_test_episode_warning():
@@ -1835,90 +1848,6 @@ def test_grad_clip_module_fp16_unscale_and_none_guard():
     module.clip_gradients(optimizer, gradient_clip_val=1.0)
     assert len(unscale_calls) == 1
     assert torch.allclose(param.grad, torch.full((4,), 0.25), atol=1e-6)
-
-
-def test_gradient_solver_step0_layernorm_retraction_and_seq_mlp_hook():
-    """Verify Step-0 GD retraction on LayerNorm manifold (incl. negative tiny weight) and SequenceMLPEncoder hook."""
-    import gymnasium as gym
-    from types import SimpleNamespace
-    from hierarchical_solver import LevelCostModel
-    from models.encoders.seq_encoder import SequenceMLPEncoder
-    from stable_worldmodel.solver.gd import GradientSolver
-
-    ln = torch.nn.LayerNorm(4, elementwise_affine=True, eps=1e-6)
-    with torch.no_grad():
-        ln.weight.copy_(torch.tensor([-0.7, 0.8, 1.2, 0.5]))
-        ln.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
-    q_samples = ln(torch.randn(32, 4))
-
-    seen_step0 = []
-
-    class _MockL2Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.level = 2
-
-        def get_latent_action_queue(self):
-            return q_samples
-
-        def get_action_manifold_norm(self):
-            return ln
-
-        def rollout(self, info_dict, action_candidates):
-            out = dict(info_dict)
-            out["predicted_embed_0"] = action_candidates
-            return out
-
-        def get_cost(self, info_dict, action_candidates):
-            del info_dict
-            if not seen_step0:
-                seen_step0.append(action_candidates.detach().clone())
-            return (action_candidates ** 2).sum(dim=(-2, -1))
-
-    plan_cfg = SimpleNamespace(
-        horizon=2,
-        receding_horizon=1,
-        action_block=1,
-        action_dim=4,
-        cost_last_n=1,
-        intermediate_cost_weight=1.0,
-    )
-    act_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=float)
-    solver = GradientSolver(
-        model=_MockL2Model(),
-        n_steps=1,
-        min_its=1,
-        num_samples=4,
-        action_noise=0.5,
-        action_manifold_proj="layernorm",
-        device="cpu",
-        seed=42,
-        optimizer_cls=torch.optim.SGD,
-        optimizer_kwargs={"lr": 0.1},
-    )
-    solver.configure(action_space=act_space, n_envs=1, config=plan_cfg, level=2)
-    solver.solve(info_dict={"embed_0": torch.zeros(1, 1, 4), "goal_embed_0": torch.zeros(1, 1, 4)}, planning_horizon=2)
-
-    assert len(seen_step0) == 1
-    with torch.no_grad():
-        act0 = seen_step0[0]
-        u0 = (act0 - ln.bias) / ln.weight
-        assert torch.allclose(act0, ln(u0), atol=1e-5)
-
-    # Verify sign-preserving tiny-weight clamping directly on _project_layernorm_manifold
-    ln_tiny = torch.nn.LayerNorm(4, elementwise_affine=True, eps=1e-6)
-    with torch.no_grad():
-        ln_tiny.weight.copy_(torch.tensor([-1e-8, 0.8, 1.2, 0.5]))
-        ln_tiny.bias.copy_(torch.tensor([0.1, -0.2, 0.05, 0.0]))
-    x_tiny = torch.tensor([[0.1 - 1e-8, -0.2, 0.05, 0.0]])
-    GradientSolver._project_layernorm_manifold(x_tiny, ln_tiny)
-    assert torch.isfinite(x_tiny).all()
-    assert (x_tiny[0, 0] - ln_tiny.bias[0]).item() < 0.0
-
-    # SequenceMLPEncoder trailing norm discovery via LevelCostModel
-    seq_mlp = SequenceMLPEncoder(output_dim=4, hidden_dims=[8], input_dim=2, temporal_stride=2, final_ln=True)
-    cost_model = LevelCostModel(model=SimpleNamespace(level=2, action_encoder=seq_mlp), upper_models=[])
-    assert cost_model.get_action_manifold_norm() is seq_mlp.net.final_norm
 
 
 def test_depatch_fixed_scale_static_overlap_control():

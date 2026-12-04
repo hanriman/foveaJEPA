@@ -12,7 +12,7 @@
 3. **`DePatch v1` learned near-zero spatial foveation (`0%` zoom-in):** Across both Push-T and FourRoom `depatch_idm` checkpoints, `mean_abs_shift` stayed below `0.041` patches and `min_scale > 1.00` (`0%` zoom-in; FourRoom `r21` enrichment `1.013x`). Because `DeformablePatchEmbed` still uses bilinear `grid_sample` with global scale `> 1.0` (~`1.10–1.17x` overlapping patches), any performance difference over `Conv2d` cannot be attributed to spatial foveation without a trained static-overlap control (`depatch_fixed_scale`).
 4. **Three concrete implementation bugs fixed:**
    - `GradClipModule.clip_gradients` skipped `GradScaler.unscale_()` under `16-mixed` AMP (`grad_clip_per_level=true`), and `DePatchGradNormCallback` logged unguarded non-finite norms during FP16 overflow steps.
-   - `GradientSolver` (`action_manifold_proj='layernorm'`) failed to project L2 initial action candidates before Step 0, flipped sign on negative weights `< 1e-6`, and `LevelCostModel.get_action_manifold_norm()` missed `SequenceMLPEncoder.net.final_norm`.
+   - `GradientSolver` (`action_manifold_proj='layernorm'`) failed to project L2 initial action candidates before Step 0, and `LevelCostModel.get_action_manifold_norm()` missed `SequenceMLPEncoder.net.final_norm`.
 
 ---
 
@@ -68,18 +68,13 @@
 ### 2.2 `GradientSolver` LayerNorm Manifold Retraction & `SequenceMLPEncoder` Hook ([stable_worldmodel/solver/gd.py](file:///Users/hanriman/Documents/github/prod/ai/wm/foveaJEPA/stable_worldmodel/solver/gd.py), [h_jepa/hierarchical_solver.py](file:///Users/hanriman/Documents/github/prod/ai/wm/foveaJEPA/h_jepa/hierarchical_solver.py))
 
 - **Bug 1 (Step-0 off-manifold initial guess):** When `action_manifold_proj='layernorm'` (`level > 1`), `GradientSolver.solve` initialized `batch_init` with Gaussian noise and evaluated Step 0 cost *before* projecting onto the LayerNorm manifold, feeding out-of-distribution norms into the L2 predictor on the first gradient evaluation.
-- **Bug 2 (Negative near-zero affine weight sign flip):** Inverting `manifold_norm.weight` clamped `w.abs() < 1e-6` to `+1e-6`, silently flipping the sign of negative near-zero weights.
-- **Bug 3 (`SequenceMLPEncoder` attribute mismatch):** `LevelCostModel.get_action_manifold_norm()` only inspected `action_encoder.final_ln` (`SequenceEncoder`), returning `None` when `action_encoder` is a `SequenceMLPEncoder` whose trailing norm lives at `action_encoder.net.final_norm`.
-- **Fix:** Extracted `_project_layernorm_manifold` with sign-preserving `w_safe` clamp, applied retraction to `batch_init` before Step 0 as well as post-step when `use_ln_proj` is enabled, and updated `LevelCostModel.get_action_manifold_norm()` to check both `.final_ln` and `.net.final_norm`.
+- **Bug 2 (`SequenceMLPEncoder` attribute mismatch):** `LevelCostModel.get_action_manifold_norm()` only inspected `action_encoder.final_ln` (`SequenceEncoder`), returning `None` when `action_encoder` is a `SequenceMLPEncoder` whose trailing norm lives at `action_encoder.net.final_norm`.
+- **Fix:** Extracted `_project_layernorm_manifold` and applied retraction to `batch_init` before Step 0 as well as post-step when `use_ln_proj` is enabled, and updated `LevelCostModel.get_action_manifold_norm()` to check both `.final_ln` and `.net.final_norm`.
 
 ### 2.3 Notebook Hardcoding & Matrix Script Drift (`notebooks/kaggle/*.ipynb`, [h_jepa/scripts/run_foveajepa_matrix.sh](file:///Users/hanriman/Documents/github/prod/ai/wm/foveaJEPA/h_jepa/scripts/run_foveajepa_matrix.sh))
 
 - **Bug:** All 8 Kaggle notebooks hardcoded `DEPATCH_OFFSET_LR_MULT = 1.0` and `DEPATCH_SCALE_BALANCE_WEIGHT = 0.01`, overriding version-aware auto-defaults (`0.25` / `0.0` when switching `DEPATCH_VERSION = "v1"` for head-to-head ablations). L2 notebooks lacked an `ACTION_MANIFOLD_PROJ` knob, and `run_foveajepa_matrix.sh` still defaulted to `DePatch v1` flags and names.
 - **Fix:** Switched `DEPATCH_OFFSET_LR_MULT` and `DEPATCH_SCALE_BALANCE_WEIGHT` to `None` (passed only when explicitly overridden), added `DEPATCH_FIXED_SCALE = None` (`_fs...` run tag) and `SYNC_BATCHNORM = True`, added `ACTION_MANIFOLD_PROJ = None` to the 4 `*_hjepa_l2.ipynb` notebooks, added step-parity comments to the 2 Push-T notebooks, and updated `run_foveajepa_matrix.sh` for `v2` parity (`IDM_ACTION_AGG`, `PREDICTOR_ACTION_NOISE_STD`, `DEPATCH_VERSION=v2`, optional `DEPATCH_FIXED_SCALE`, `SYNC_BATCHNORM`).
-
-### 2.4 IDM Target Variance Telemetry ([h_jepa/hjepa_utils.py](file:///Users/hanriman/Documents/github/prod/ai/wm/foveaJEPA/h_jepa/hjepa_utils.py))
-
-- **Addition:** Logged `{stage}/idm/target_std_level{N}` in training/validation telemetry so low-variance or constant-action regressions (`idm_action_agg='mean'` vs. `'stack'`) are directly visible in metrics without requiring `eval.py`.
 
 ---
 
