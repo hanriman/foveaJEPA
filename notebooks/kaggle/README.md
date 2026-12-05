@@ -19,6 +19,7 @@ Self-contained notebooks for test runs and ablations on Kaggle GPUs (`T4 x2` or 
 Because full 10-epoch FourRoom DDP training + 50-task long-horizon (`H=23`) planning evaluation can exceed Kaggle's 12-hour timeout in a single run, use the split notebooks:
 1. **Commit Training (`fourroom_lewm_l1_train.ipynb` or `fourroom_hjepa_l2_train.ipynb`)** via **Save & Run All (Commit)**:
    - Clones repo and builds `.venv` inside `/tmp/foveaJEPA` so Kaggle Output persists **only** `/kaggle/working/ckpts/fourroom/<model>/seed<seed>/` (fast commit save, small output footprint).
+   - Defaults to `RESUME_EVERY_N_STEPS = 2000` (saving `lightning_resume/last.ckpt` every ~20 min and at every epoch end). If a 10-epoch commit hits Kaggle's 12-hour limit, attach that commit's output via **+ Add Input → Notebook Output** and re-run — it auto-discovers `lightning_resume/last.ckpt` under `/kaggle/input/**/` and finishes the remaining epochs seamlessly.
    - Runs fast (~2 min) offline telemetry, FourRoom foveation concentration (`--env-mode fourroom`), and 3-in-1 Latent X-ray right after training.
 2. **Run Evaluation (`fourroom_lewm_l1_eval.ipynb` or `fourroom_hjepa_l2_eval.ipynb`)**:
    - In Kaggle's right sidebar, click **"+ Add Input" → "Notebook Output"** and attach your completed training commit (no manual path configuration needed — Cell 3 auto-discovers `*_object.ckpt` + `normalizer.pt` + `spt/` logs under `/kaggle/input/**/`).
