@@ -55,25 +55,26 @@ pytest -v h_jepa/tests/test_depatch_idm.py
 
 ## 2) Kaggle & Google Colab Runs (Push-T, FourRoom, Visual AntMaze & OGBench Cube)
 
-All 8 ready-to-run Kaggle notebooks live in [`notebooks/kaggle/`](notebooks/kaggle/README.md) and 8 matching single-GPU Google Colab notebooks (L4 / A100 with automatic Google Drive persistence) live in [`notebooks/colab/`](notebooks/colab/README.md); all default to `DEPATCH_VERSION = "v2"`. Each notebook clones `https://github.com/hanriman/foveaJEPA.git`, installs dependencies via `uv`, downloads HDF5 datasets + 50-task eval trajectories, runs training + MPC planning eval + latent X-ray & foveation plots, and persists results:
+All Kaggle notebooks live in [`notebooks/kaggle/`](notebooks/kaggle/README.md) (including 12h commit-safe **Train + Eval split notebooks** for FourRoom) and 8 matching single-GPU Google Colab notebooks (L4 / A100 with automatic Google Drive persistence) live in [`notebooks/colab/`](notebooks/colab/README.md); all default to `DEPATCH_VERSION = "v2"`. Push-T Colab notebooks default to the original full Push-T dataset (`quentinll/lewm-pusht`, toggleable to `Hanifanrn/pusht-5k`) and automatically pull pretrained upstream `jepa-world-models/h-jepa` `conv` baselines instead of retraining them:
 
 | Kaggle Notebook | Colab Notebook | Dataset (HuggingFace) | Levels | Eval Planner |
 | :--- | :--- | :--- | :--- | :--- |
-| [`pusht_lewm_l1.ipynb`](notebooks/kaggle/pusht_lewm_l1.ipynb) | [`pusht_lewm_l1.ipynb`](notebooks/colab/pusht_lewm_l1.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=1` (2×2 arm selector) | `pusht_flat` |
-| [`pusht_hjepa_l2.ipynb`](notebooks/kaggle/pusht_hjepa_l2.ipynb) | [`pusht_hjepa_l2.ipynb`](notebooks/colab/pusht_hjepa_l2.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=2` (`depatch_idm` L1 / `conv`) | `pusht_l2` |
-| [`fourroom_lewm_l1.ipynb`](notebooks/kaggle/fourroom_lewm_l1.ipynb) | [`fourroom_lewm_l1.ipynb`](notebooks/colab/fourroom_lewm_l1.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=1` (2×2 arm selector) | `fourroom_flat` |
-| [`fourroom_hjepa_l2.ipynb`](notebooks/kaggle/fourroom_hjepa_l2.ipynb) | [`fourroom_hjepa_l2.ipynb`](notebooks/colab/fourroom_hjepa_l2.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=2` (`depatch_idm` L1 / `conv`) | `fourroom_l2` |
+| [`pusht_lewm_l1.ipynb`](notebooks/kaggle/pusht_lewm_l1.ipynb) | [`pusht_lewm_l1.ipynb`](notebooks/colab/pusht_lewm_l1.ipynb) | [`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht) (Colab default) / [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=1` (2×2 arm selector) | `pusht_flat` |
+| [`pusht_hjepa_l2.ipynb`](notebooks/kaggle/pusht_hjepa_l2.ipynb) | [`pusht_hjepa_l2.ipynb`](notebooks/colab/pusht_hjepa_l2.ipynb) | [`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht) (Colab default) / [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `L=2` (`depatch_idm` L1 / `conv`) | `pusht_l2` |
+| [`fourroom_lewm_l1_train.ipynb`](notebooks/kaggle/fourroom_lewm_l1_train.ipynb) + [`_eval.ipynb`](notebooks/kaggle/fourroom_lewm_l1_eval.ipynb) | [`fourroom_lewm_l1.ipynb`](notebooks/colab/fourroom_lewm_l1.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=1` (2×2 arm selector) | `fourroom_flat` |
+| [`fourroom_hjepa_l2_train.ipynb`](notebooks/kaggle/fourroom_hjepa_l2_train.ipynb) + [`_eval.ipynb`](notebooks/kaggle/fourroom_hjepa_l2_eval.ipynb) | [`fourroom_hjepa_l2.ipynb`](notebooks/colab/fourroom_hjepa_l2.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) | `L=2` (`depatch_idm` L1 / `conv`) | `fourroom_l2` |
 | [`antmaze_lewm_l1.ipynb`](notebooks/kaggle/antmaze_lewm_l1.ipynb) | [`antmaze_lewm_l1.ipynb`](notebooks/colab/antmaze_lewm_l1.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `L=1` (2×2 arm selector) | `ant_flat` |
 | [`antmaze_hjepa_l2.ipynb`](notebooks/kaggle/antmaze_hjepa_l2.ipynb) | [`antmaze_hjepa_l2.ipynb`](notebooks/colab/antmaze_hjepa_l2.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `L=2` (`depatch_idm` L1 / `conv`) | `ant_l2` |
 | [`cube_lewm_l1.ipynb`](notebooks/kaggle/cube_lewm_l1.ipynb) | [`cube_lewm_l1.ipynb`](notebooks/colab/cube_lewm_l1.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) | `L=1` (2×2 arm selector) | `cube_flat` |
 | [`cube_hjepa_l2.ipynb`](notebooks/kaggle/cube_hjepa_l2.ipynb) | [`cube_hjepa_l2.ipynb`](notebooks/colab/cube_hjepa_l2.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) | `L=2` (`depatch_idm` L1 / `conv`) | `cube_l2` |
 
-To download datasets and evaluation trajectories locally:
+To download datasets, pretrained upstream `conv` checkpoints, and evaluation trajectories locally:
 
 ```bash
 export HJEPA_HOME=/path/to/data
 bash scripts/download_eval_trajs.sh
-bash scripts/download_datasets.sh pusht   # or: fourroom | ant | cube | all
+PUSHT_DATASET=full bash scripts/download_datasets.sh pusht   # or default 5k | fourroom | ant | cube | all
+bash scripts/download_pretrained_ckpt.sh pusht pusht_lewm 42 # official upstream conv baseline (no retraining)
 ```
 
 ---

@@ -1,6 +1,6 @@
 # Kaggle Notebooks for FoveaJEPA
 
-Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (`T4 x2` or `P100 16 GB`). For single-GPU **Google Colab** (`L4` / `A100`) with automatic Google Drive persistence, see [`notebooks/colab/README.md`](../colab/README.md).
+Self-contained notebooks for test runs and ablations on Kaggle GPUs (`T4 x2` or `P100 16 GB`), including dedicated **Train + Eval split notebooks for FourRoom** so training and 50-task planning evaluation each run cleanly within Kaggle's 12-hour `Save & Run All` commit limit. For single-GPU **Google Colab** (`L4` / `A100`) with automatic Google Drive persistence, see [`notebooks/colab/README.md`](../colab/README.md).
 
 | Notebook | Dataset (HuggingFace) | Model | Eval Planner | Default Arm |
 | :--- | :--- | :--- | :--- | :--- |
@@ -8,10 +8,22 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
 | [pusht_hjepa_l2.ipynb](pusht_hjepa_l2.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `pusht_hjepa_l2` (`L=2`) | `pusht_l2` | `depatch_idm` (L1 only) |
 | [antmaze_lewm_l1.ipynb](antmaze_lewm_l1.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `ant_lewm` (`L=1`) | `ant_flat` | `depatch_idm` |
 | [antmaze_hjepa_l2.ipynb](antmaze_hjepa_l2.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `ant_hjepa_l2` (`L=2`) | `ant_l2` | `depatch_idm` (L1 only) |
-| [fourroom_lewm_l1.ipynb](fourroom_lewm_l1.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (original, ~4.3 GB) | `fourroom_lewm` (`L=1`) | `fourroom_flat` | `depatch_idm` |
-| [fourroom_hjepa_l2.ipynb](fourroom_hjepa_l2.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (original, ~4.3 GB) | `fourroom_hjepa_l2` (`L=2`) | `fourroom_l2` | `depatch_idm` (L1 only) |
+| [fourroom_lewm_l1_train.ipynb](fourroom_lewm_l1_train.ipynb) / [fourroom_lewm_l1_eval.ipynb](fourroom_lewm_l1_eval.ipynb) *(Recommended split)* | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (original, ~4.3 GB) | `fourroom_lewm` (`L=1`) | `fourroom_flat` | `depatch_idm` |
+| [fourroom_hjepa_l2_train.ipynb](fourroom_hjepa_l2_train.ipynb) / [fourroom_hjepa_l2_eval.ipynb](fourroom_hjepa_l2_eval.ipynb) *(Recommended split)* | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (original, ~4.3 GB) | `fourroom_hjepa_l2` (`L=2`) | `fourroom_l2` | `depatch_idm` (L1 only) |
+| [fourroom_smoke_test.ipynb](fourroom_smoke_test.ipynb) *(1-epoch + 1-eval test run)* | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (original, ~4.3 GB) | `fourroom_lewm` / `l2` (`NUM_LEVELS=1` or `2`) | `fourroom_flat` / `l2` | `depatch_idm` (`1 ep`, `1 eval`) |
+| [fourroom_lewm_l1.ipynb](fourroom_lewm_l1.ipynb) / [fourroom_hjepa_l2.ipynb](fourroom_hjepa_l2.ipynb) *(All-in-one)* | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (original, ~4.3 GB) | `fourroom_lewm` / `l2` | `fourroom_flat` / `l2` | `depatch_idm` |
 | [cube_lewm_l1.ipynb](cube_lewm_l1.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) (original, 46.2 GB archive) | `cube_lewm` (`L=1`) | `cube_flat` | `depatch_idm` |
 | [cube_hjepa_l2.ipynb](cube_hjepa_l2.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) (original, 46.2 GB archive) | `cube_hjepa_l2` (`L=2`) | `cube_l2` | `depatch_idm` (L1 only) |
+
+## Split Train → Eval Workflow for FourRoom (Kaggle 12h Commit-Safe)
+Because full 10-epoch FourRoom DDP training + 50-task long-horizon (`H=23`) planning evaluation can exceed Kaggle's 12-hour timeout in a single run, use the split notebooks:
+1. **Commit Training (`fourroom_lewm_l1_train.ipynb` or `fourroom_hjepa_l2_train.ipynb`)** via **Save & Run All (Commit)**:
+   - Clones repo and builds `.venv` inside `/tmp/foveaJEPA` so Kaggle Output persists **only** `/kaggle/working/ckpts/fourroom/<model>/seed<seed>/` (fast commit save, small output footprint).
+   - Runs fast (~2 min) offline telemetry, FourRoom foveation concentration (`--env-mode fourroom`), and 3-in-1 Latent X-ray right after training.
+2. **Run Evaluation (`fourroom_lewm_l1_eval.ipynb` or `fourroom_hjepa_l2_eval.ipynb`)**:
+   - In Kaggle's right sidebar, click **"+ Add Input" → "Notebook Output"** and attach your completed training commit (no manual path configuration needed — Cell 3 auto-discovers `*_object.ckpt` + `normalizer.pt` + `spt/` logs under `/kaggle/input/**/`).
+   - Downloads **only** the 50-task eval trajectories + 0.2 GB validation HDF5 (`FOURROOM_VAL_ONLY=1`, skipping the 4.1 GB training file), runs 2-GPU sharded 50-task planning eval, plots X-ray/foveation side-by-side against the official pretrained `jepa-world-models/h-jepa` `conv` baseline, and exports a results zip.
+   - To evaluate the official upstream pretrained `conv` baseline directly without training it, simply set `EVAL_UPSTREAM_CONV_BASELINE = True` in the Eval notebook!
 
 ## Required Kaggle Notebook Settings
 - **Accelerator:** GPU (`T4 x2` or `P100 16 GB`)
@@ -28,7 +40,8 @@ Eight self-contained notebooks for fast test runs and ablations on Kaggle GPUs (
    - `ARM = "depatch"` — DePatch without IDM
    - `ARM = "conv_idm"` — matched Conv2d + IDM control (`LAMBDA_IDM_L1 = 1.0` default)
    - `ARM = "depatch_idm"` — FoveaJEPA (DePatch + Level-1 IDM, `LAMBDA_IDM_L1 = 1.0` default)
-   - **DePatch v2, static-overlap & landscape knobs:** `DEPATCH_VERSION = "v2"` (`_v2` checkpoint tag), `DEPATCH_OFFSET_LR_MULT = None` (auto `1.0` for `v2`, `0.25` for `v1`), `DEPATCH_SCALE_BALANCE_WEIGHT = None` (auto `0.01` for `v2`, `0.0` for `v1`), `DEPATCH_FIXED_SCALE = None` (static-overlap control, e.g. `1.2` → `_fs1p2` tag), `SYNC_BATCHNORM = True`, `IDM_INPUT_MODE = "concat"`, `IDM_ACTION_AGG = "stack"` (use `"mean"` for noisy exploration), opt-in `PREDICTOR_ACTION_NOISE_STD = 0.0` (`_an...` tag), and on L2 notebooks `ACTION_MANIFOLD_PROJ = None` (or `"layernorm"`, passed via `+solver.solvers.level2.action_manifold_proj=`).
+   - **FourRoom defaults:** All FourRoom Kaggle notebooks (`_train`, `_smoke_test`, and all-in-one) default to `LAMBDA_IDM_L1 = 0.5`, `IDM_ACTION_AGG = "mean"`, and `PREDICTOR_ACTION_NOISE_STD = 0.05` (keeping IDM loss share around ~25–35% to preserve long-horizon `Δt=75` goal geometry while widening `H=23` GD planning basins).
+   - **DePatch v2, static-overlap & landscape knobs:** `DEPATCH_VERSION = "v2"` (`_v2` checkpoint tag), `DEPATCH_OFFSET_LR_MULT = None` (auto `1.0` for `v2`, `0.25` for `v1`), `DEPATCH_SCALE_BALANCE_WEIGHT = None` (auto `0.01` for `v2`, `0.0` for `v1`), `DEPATCH_FIXED_SCALE = None` (static-overlap control, e.g. `1.2` → `_fs1p2` tag), `SYNC_BATCHNORM = True`, `IDM_INPUT_MODE = "concat"`, `IDM_ACTION_AGG = "stack"` (`"mean"` on FourRoom), opt-in `PREDICTOR_ACTION_NOISE_STD = 0.0` (`0.05` on FourRoom, `_an...` tag), and on L2 notebooks `ACTION_MANIFOLD_PROJ = None` (or `"layernorm"`, passed via `+solver.solvers.level2.action_manifold_proj=`).
 6. **End-to-end outputs:** Runs `pytest` sanity gate → training → closed-loop planning eval (`eval.py`, auto-resuming `EVAL_OUT_DIR/chunks/` when `SKIP_TRAINING=True`) → `spt/runs/**/metrics.csv` telemetry curves + `viz_depatch.py` foveation overlays + `probe_latents.py` 3-in-1 offline latent x-ray (Ridge state probing `R²/NMSE`, `H=1..20` open-loop rollout error, and goal-distance Spearman `ρ`) → exports `/kaggle/working/<stem>_results.zip`.
 
 ## Paper-Exact Full-Run Defaults vs. Quick Smoke Tests

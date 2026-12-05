@@ -4,8 +4,8 @@ Eight self-contained notebooks configured for single-GPU **Google Colab** (`L4 2
 
 | Notebook | Dataset (HuggingFace) | Model | Eval Planner | Default Epochs |
 | :--- | :--- | :--- | :--- | :---: |
-| [pusht_lewm_l1.ipynb](pusht_lewm_l1.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `pusht_lewm` (`L=1`) | `pusht_flat` | `10` |
-| [pusht_hjepa_l2.ipynb](pusht_hjepa_l2.ipynb) | [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) | `pusht_hjepa_l2` (`L=2`) | `pusht_l2` | `9` |
+| [pusht_lewm_l1.ipynb](pusht_lewm_l1.ipynb) | [`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht) (`full`, default) or [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) (`5k`) | `pusht_lewm` (`L=1`) | `pusht_flat` | `10` |
+| [pusht_hjepa_l2.ipynb](pusht_hjepa_l2.ipynb) | [`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht) (`full`, default) or [`Hanifanrn/pusht-5k`](https://huggingface.co/datasets/Hanifanrn/pusht-5k) (`5k`) | `pusht_hjepa_l2` (`L=2`) | `pusht_l2` | `9` |
 | [fourroom_lewm_l1.ipynb](fourroom_lewm_l1.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (~4.3 GB) | `fourroom_lewm` (`L=1`) | `fourroom_flat` | `10` |
 | [fourroom_hjepa_l2.ipynb](fourroom_hjepa_l2.ipynb) | [`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa) (~4.3 GB) | `fourroom_hjepa_l2` (`L=2`) | `fourroom_l2` | `7` |
 | [antmaze_lewm_l1.ipynb](antmaze_lewm_l1.ipynb) | [`Hanifanrn/antmaze-10k`](https://huggingface.co/datasets/Hanifanrn/antmaze-10k) | `ant_lewm` (`L=1`) | `ant_flat` | `7` |
@@ -13,13 +13,19 @@ Eight self-contained notebooks configured for single-GPU **Google Colab** (`L4 2
 | [cube_lewm_l1.ipynb](cube_lewm_l1.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) (46.2 GB archive) | `cube_lewm` (`L=1`) | `cube_flat` | `10` |
 | [cube_hjepa_l2.ipynb](cube_hjepa_l2.ipynb) | [`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube) (46.2 GB archive) | `cube_hjepa_l2` (`L=2`) | `cube_l2` | `8` |
 
+## Original Push-T (`full`) & Pretrained Upstream Baselines
+- Both Push-T Colab notebooks default to `PUSHT_DATASET = "full"` (`quentinll/lewm-pusht`, streaming `pusht_expert_train.h5.zst` ~13.1 GB directly through `zstd -d` -> ~38–40 GB uncompressed on `/tmp` without storing the archive on disk, plus `pusht_expert_val.h5` from `jepa-world-models/h-jepa`). Requires **~42+ GB free** on `/tmp` (use **A100/L4** for `"full"`, or set `PUSHT_DATASET = "5k"` for quick T4 smoke tests); `_full` runs are tagged separately in Drive so they never collide with `pusht-5k` runs.
+- **FourRoom defaults:** Both FourRoom Colab notebooks default to `LAMBDA_IDM_L1 = 0.5`, `IDM_ACTION_AGG = "mean"`, and `PREDICTOR_ACTION_NOISE_STD = 0.05` (balanced ~25–35% IDM loss share, noise-free net-displacement IDM target, and smoothed long-horizon `H=23` GD planning basins).
+- **No need to retrain native `conv` (`λ=0`):** With `USE_PRETRAINED_CONV = True` (default) on `PUSHT_DATASET = "full"`, setting `ARM = "conv"` downloads the official pretrained `jepa-world-models/h-jepa` checkpoint (`pusht_lewm` or `pusht_hjepa_l2`, seeds `42/43/44`), skips training, and downloads only the 16 MB validation HDF5 (`PUSHT_VAL_ONLY=1`).
+- With `DOWNLOAD_UPSTREAM_CONV_BASELINE = True` (default), Stage 6 automatically pulls the official upstream `conv` checkpoint for side-by-side comparison in `foveation_comparison.png` and `latent_xray.png`.
+
 ## Recommended Colab GPUs
 
 | Colab GPU | VRAM | Precision | Est. Push-T `10`-Epoch + Eval | Best For |
 | :--- | :---: | :---: | :---: | :--- |
-| **L4** *(Recommended)* | 24 GB | `bf16-mixed` + TF32 | ~4.5–6 hrs | Best Compute-Unit efficiency for 10-epoch runs & ablations |
-| **A100** | 40 / 80 GB | `bf16-mixed` + TF32 | ~2–3 hrs *(20 ep in ~4–6 hrs)* | Fast turnaround & 20-epoch `pusht-5k` step-parity runs |
-| **T4** | 16 GB | `16-mixed` | ~13–15 hrs *(timeout risk)* | Quick 1-ep smoke tests or `64×64` FourRoom only |
+| **A100** *(Recommended for full Push-T)* | 40 / 80 GB | `bf16-mixed` + TF32 | ~8–11 hrs (`full`) / ~2–3 hrs (`5k`) | Original full Push-T (`quentinll/lewm-pusht`) & fast multi-arm runs |
+| **L4** *(Recommended for `5k` / eval)* | 24 GB | `bf16-mixed` + TF32 | ~4.5–6 hrs (`5k`) | Best Compute-Unit efficiency for `pusht-5k`, FourRoom, or eval-only |
+| **T4** | 16 GB | `16-mixed` | ~13–15 hrs (`5k`, timeout risk) | Quick 1-ep smoke tests or `64×64` FourRoom only |
 
 ## Google Drive Persistence & Local-SSD Execution
 
